@@ -1,11 +1,16 @@
 import React from "react";
-import { LoaderCircle, LogOut, Mail, Plus } from "lucide-react";
+import { Mail, Plus } from "lucide-react";
+import type { ThemeMode } from "../types";
+import { SettingsMenu } from "./SettingsMenu";
 
 interface NavbarProps {
   email?: string | null;
   busy: boolean;
   switchingAccount: boolean;
   hasMessages: boolean;
+  themeMode: ThemeMode;
+  resolvedTheme: "light" | "dark";
+  onChangeTheme: (mode: ThemeMode) => void;
   onSwitchAccount: () => void;
   onResetChat: () => void;
 }
@@ -15,6 +20,9 @@ export const Navbar: React.FC<NavbarProps> = ({
   busy,
   switchingAccount,
   hasMessages,
+  themeMode,
+  resolvedTheme,
+  onChangeTheme,
   onSwitchAccount,
   onResetChat,
 }) => {
@@ -53,26 +61,16 @@ export const Navbar: React.FC<NavbarProps> = ({
           <Plus size={15} />
           <span className="nav-label">New chat</span>
         </button>
-        <button
-          className="nav-action-button switch-account-button"
-          type="button"
-          onClick={onSwitchAccount}
-          disabled={busy || switchingAccount}
-          title={email ? `Switch Google account (${email})` : "Switch Google account"}
-          aria-label="Switch Google account"
-        >
-          {switchingAccount ? (
-            <LoaderCircle size={15} className="spin" />
-          ) : (
-            <LogOut size={15} />
-          )}
-          <span className="nav-label-full">
-            {switchingAccount ? "Switching…" : "Switch account"}
-          </span>
-          <span className="nav-label-compact">
-            {switchingAccount ? "…" : "Switch"}
-          </span>
-        </button>
+
+        <SettingsMenu
+          themeMode={themeMode}
+          resolvedTheme={resolvedTheme}
+          onChangeTheme={onChangeTheme}
+          email={email}
+          busy={busy}
+          switchingAccount={switchingAccount}
+          onSwitchAccount={onSwitchAccount}
+        />
       </div>
     </header>
   );

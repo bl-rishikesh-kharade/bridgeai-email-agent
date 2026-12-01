@@ -33,3 +33,5 @@ export type Message = {
   time: Date;
   emailOptions?: ChatEmailOption[];
 };
+
+export type ThemeMode = "system" | "light" | "dark";

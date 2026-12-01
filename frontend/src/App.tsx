@@ -11,13 +11,32 @@ import {
 } from "lucide-react";
 import Markdown from "react-markdown";
 
-import type { AuthStatus, ChatEmailOption, ChatResponse, Message } from "./types";
+import type { AuthStatus, ChatEmailOption, ChatResponse, Message, ThemeMode } from "./types";
 import { Navbar } from "./components/Navbar";
+import { SettingsMenu } from "./components/SettingsMenu";
 import { EmailCard } from "./components/EmailCard";
 import { EmailActionToolbar } from "./components/EmailActionToolbar";
 import { ChatComposer } from "./components/ChatComposer";
 
 const SESSION_STORAGE_KEY = "bridgeai_active_chat";
+const THEME_STORAGE_KEY = "bridgeai_theme";
+
+function loadThemeMode(): ThemeMode {
+  try {
+    const saved = localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === "light" || saved === "dark" || saved === "system") {
+      return saved;
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return "system";
+}
+
+function getSystemPrefersDark(): boolean {
+  if (typeof window === "undefined" || !window.matchMedia) return false;
+  return window.matchMedia("(prefers-color-scheme: dark)").matches;
+}
 
 function createId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -87,8 +106,40 @@ function App() {
   const [selectedEmailIds, setSelectedEmailIds] = useState<Set<string>>(new Set());
   const [markedReadIds, setMarkedReadIds] = useState<Set<string>>(new Set());
   const [markingRead, setMarkingRead] = useState(false);
+  const [themeMode, setThemeMode] = useState<ThemeMode>(loadThemeMode);
+  const [systemDark, setSystemDark] = useState<boolean>(getSystemPrefersDark);
+
+  const resolvedTheme: "light" | "dark" =
+    themeMode === "system" ? (systemDark ? "dark" : "light") : themeMode;
 
   const chatBodyRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!window.matchMedia) return;
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = (event: MediaQueryListEvent) => setSystemDark(event.matches);
+    setSystemDark(media.matches);
+    if (typeof media.addEventListener === "function") {
+      media.addEventListener("change", onChange);
+      return () => media.removeEventListener("change", onChange);
+    }
+    media.addListener(onChange);
+    return () => media.removeListener(onChange);
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, themeMode);
+    } catch {
+      // Ignore storage access errors
+    }
+    document.documentElement.setAttribute("data-theme", resolvedTheme);
+    document.documentElement.style.colorScheme = resolvedTheme;
+    const themeMeta = document.querySelector('meta[name="theme-color"]');
+    if (themeMeta) {
+      themeMeta.setAttribute("content", resolvedTheme === "dark" ? "#111827" : "#ffffff");
+    }
+  }, [themeMode, resolvedTheme]);
 
   useEffect(() => {
     void checkAuth();
@@ -365,6 +416,13 @@ function App() {
               <span>Email Agent</span>
             </span>
           </a>
+          <div className="topbar-right">
+            <SettingsMenu
+              themeMode={themeMode}
+              resolvedTheme={resolvedTheme}
+              onChangeTheme={setThemeMode}
+            />
+          </div>
         </header>
         <main className="auth-main">
           <section className="auth-card">
@@ -416,6 +474,9 @@ function App() {
         busy={busy}
         switchingAccount={switchingAccount}
         hasMessages={messages.length > 0}
+        themeMode={themeMode}
+        resolvedTheme={resolvedTheme}
+        onChangeTheme={setThemeMode}
         onSwitchAccount={() => void switchGoogleAccount()}
         onResetChat={handleResetChat}
       />
