@@ -72,3 +72,22 @@ def test_chat_service_instant_fast_path_greeting():
     assert result["email_results"] == []
 
 
+def test_chat_service_follow_up_greeting_skips_repeat_intro():
+    provider = FakeEmailProvider()
+
+    def failing_model_turn(*args, **kwargs):
+        raise AssertionError("model_turn should NOT be called for simple follow-up greetings")
+
+    service = build_chat_service(provider, model_turn=failing_model_turn)
+    result = service.handle_request({
+        "message": "Hey",
+        "history": [
+            {"role": "user", "text": "Hey"},
+            {"role": "assistant", "text": "Hey! I'm BridgeAI, your private AI email assistant."},
+        ],
+    })
+
+    assert "BridgeAI, your private AI email assistant" not in result["response"]
+    assert result["email_results"] == []
+
+

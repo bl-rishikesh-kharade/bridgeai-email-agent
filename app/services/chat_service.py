@@ -59,16 +59,15 @@ CONVERSATIONAL_THANKS_PATTERN = re.compile(
 )
 
 
-def _check_conversational_fast_path(message: str) -> str | None:
+def _check_conversational_fast_path(message: str, *, has_history: bool = False) -> str | None:
     """Return instant response for pure greetings or courtesies without making external LLM calls."""
     cleaned = message.strip()
     if CONVERSATIONAL_GREETING_PATTERN.match(cleaned):
+        if has_history:
+            return "Hey! What would you like me to check in your emails next?"
         return (
-            "Hello! I'm BridgeAI, your private AI email assistant. How can I help you with your inbox today?\n\n"
-            "Feel free to ask me to:\n"
-            "• Find specific emails (e.g., *\"Find emails from last week about project updates\"*)\n"
-            "• Filter unread or important messages (e.g., *\"Show my unread important emails\"*)\n"
-            "• Summarize or review an email (e.g., *\"Summarize the latest email from Alex\"*)"
+            "Hey! I'm BridgeAI, your private AI email assistant. How can I help with your inbox today?\n\n"
+            "Try asking for **unread important** emails, a quick summary of a long message, or anything specific you're looking for."
         )
     if CONVERSATIONAL_THANKS_PATTERN.match(cleaned):
         return "You're very welcome! Let me know if you need anything else with your mailbox."
@@ -99,9 +98,10 @@ class ChatService:
         """Process one message; the temporary request context is discarded afterward."""
         # Fast path 1: Instant response (<50ms) for pure greetings/courtesies without external LLM network latency
         raw_msg = (request.get("message") or "").strip()
-        fast_resp = _check_conversational_fast_path(raw_msg)
+        has_history = bool(request.get("history"))
+        fast_resp = _check_conversational_fast_path(raw_msg, has_history=has_history)
         if fast_resp:
-            log_event("chat.fast_path_greeting.hit", prompt_message=raw_msg)
+            log_event("chat.fast_path_greeting.hit", prompt_message=raw_msg, has_history=has_history)
             return {
                 "response": fast_resp,
                 "current_email_id": request.get("current_email_id"),
@@ -216,8 +216,8 @@ class ChatService:
     @staticmethod
     def _prepare_request(request_context: dict[str, Any]) -> dict[str, Any]:
         message = request_context.get("message", "")
-        # Keep immediate multi-turn context lean (last 4 turns) to minimize token consumption
-        history = (request_context.get("history") or [])[-4:]
+        # Keep immediate multi-turn context lean (last 6 turns) to preserve follow-ups with low token cost
+        history = (request_context.get("history") or [])[-6:]
         messages = []
         for turn in history:
             role = "model" if turn.get("role") == "assistant" else "user"

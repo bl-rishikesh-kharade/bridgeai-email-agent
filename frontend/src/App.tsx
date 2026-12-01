@@ -303,7 +303,7 @@ function App() {
       setLoadingText("Thinking…");
     }
 
-    const historyPayload = messages.slice(-4).map((m) => ({
+    const historyPayload = messages.slice(-6).map((m) => ({
       role: m.role,
       text: m.text,
     }));
