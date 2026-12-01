@@ -105,8 +105,11 @@ class GmailEmailProvider:
         headers = {str(h.get("name", "")).lower(): str(h.get("value", ""))
                    for h in raw["payload"].get("headers", []) if isinstance(h, dict)}
         from_header = headers.get("from", "").strip()
-        parsed_senders = [addr for _, addr in getaddresses([from_header]) if addr]
+        parsed_from = getaddresses([from_header])
+        parsed_senders = [addr for _, addr in parsed_from if addr]
+        parsed_names = [name.strip() for name, _ in parsed_from if name and name.strip()]
         sender = parsed_senders[0] if parsed_senders else (from_header or "unknown")
+        sender_name = parsed_names[0] if parsed_names else None
 
         to_header = headers.get("to", "").strip()
         parsed_recipients = [addr for _, addr in getaddresses([to_header]) if addr]
@@ -124,7 +127,7 @@ class GmailEmailProvider:
             received_at = None
         return Email(id=message_id, provider_message_id=message_id,
                      thread_id=raw.get("threadId") or message_id, sender=sender,
-                     receiver=receiver, subject=headers.get("subject", "(no subject)"),
+                     sender_name=sender_name, receiver=receiver, subject=headers.get("subject", "(no subject)"),
                      body=cls._body(raw["payload"]), is_read="UNREAD" not in labels,
                      received_at=received_at, labels=labels)
 
@@ -370,3 +373,187 @@ class GmailEmailProvider:
                     return self.mark_as_read(clean_ids, _retry=False)
                 raise GmailAuthorizationError("Gmail access is denied; check modified permissions.") from exc
             raise GmailProviderError("Failed to mark emails as read.") from exc
+
+    def fetch_emails_by_ids(self, email_ids: list[str], *, batch_size: int = 50, _retry: bool = True) -> list[Email]:
+        """Fetch specific emails by Gmail message IDs using batch HTTP requests with sequential fallback."""
+        clean_ids = [str(eid).strip() for eid in email_ids if str(eid).strip()]
+        if not clean_ids:
+            return []
+        try:
+            messages: list[Email] = []
+            can_batch = hasattr(self._gmail, "new_batch_http_request") and callable(getattr(self._gmail, "new_batch_http_request"))
+            if can_batch:
+                try:
+                    messages_by_id: dict[str, Email] = {}
+                    for chunk_start in range(0, len(clean_ids), batch_size):
+                        chunk = clean_ids[chunk_start : chunk_start + batch_size]
+                        batch = self._gmail.new_batch_http_request()
+
+                        def _make_callback(mid):
+                            def _cb(request_id, response, exception):
+                                if exception is None and response:
+                                    try:
+                                        messages_by_id[mid] = self.map_message(response)
+                                    except Exception:
+                                        pass
+                                elif getattr(exception, "resp", None) is not None and getattr(exception.resp, "status", None) in {401, 403}:
+                                    raise exception
+                            return _cb
+
+                        for mid in chunk:
+                            req = self._gmail.users().messages().get(userId="me", id=mid, format="full")
+                            batch.add(req, callback=_make_callback(mid))
+                        batch.execute()
+
+                    for mid in clean_ids:
+                        if mid in messages_by_id:
+                            messages.append(messages_by_id[mid])
+                    return messages
+                except Exception as batch_exc:
+                    if getattr(batch_exc, "resp", None) is not None and getattr(batch_exc.resp, "status", None) in {401, 403}:
+                        raise batch_exc
+
+            for mid in clean_ids:
+                try:
+                    email = self.get_email(mid, _retry=False)
+                    if email is not None:
+                        messages.append(email)
+                except GmailAuthorizationError:
+                    raise
+                except GmailProviderError:
+                    continue
+            return messages
+        except GmailProviderError:
+            raise
+        except Exception as exc:
+            if getattr(exc, "resp", None) is not None and getattr(exc.resp, "status", None) in {401, 403}:
+                if _retry and self._oauth_manager:
+                    self.refresh_and_reset()
+                    return self.fetch_emails_by_ids(clean_ids, batch_size=batch_size, _retry=False)
+                raise GmailAuthorizationError("Gmail access is denied.") from exc
+            raise GmailProviderError("Gmail batch retrieval failed.") from exc
+
+    def get_profile_history_id(self, *, _retry: bool = True) -> str | None:
+        """Return the mailbox's current Gmail historyId checkpoint."""
+        try:
+            profile = self._gmail.users().getProfile(userId="me").execute()
+            email_addr = str(profile.get("emailAddress", "")).strip()
+            if email_addr:
+                self._account_email = email_addr
+            hist_id = profile.get("historyId")
+            return str(hist_id) if hist_id is not None else None
+        except Exception as exc:
+            if getattr(exc, "resp", None) is not None and getattr(exc.resp, "status", None) in {401, 403}:
+                if _retry and self._oauth_manager:
+                    self.refresh_and_reset()
+                    return self.get_profile_history_id(_retry=False)
+                raise GmailAuthorizationError("Gmail access is denied.") from exc
+            return None
+
+    def list_message_ids_page(
+        self,
+        *,
+        page_token: str | None = None,
+        query: str | None = None,
+        max_results: int = 100,
+        include_spam_trash: bool = False,
+        _retry: bool = True,
+    ) -> tuple[list[str], str | None]:
+        """Return one page of Gmail message IDs and nextPageToken for progressive backfill."""
+        try:
+            args: dict = {"userId": "me", "maxResults": max(1, min(max_results, 500))}
+            if page_token:
+                args["pageToken"] = page_token
+            if query:
+                args["q"] = query
+            if include_spam_trash or self._requires_spam_trash(query, None, include_spam_trash):
+                args["includeSpamTrash"] = True
+            result = self._gmail.users().messages().list(**args).execute()
+            ids = [str(m.get("id")) for m in result.get("messages", []) if m.get("id")]
+            return ids, result.get("nextPageToken")
+        except Exception as exc:
+            if getattr(exc, "resp", None) is not None and getattr(exc.resp, "status", None) in {401, 403}:
+                if _retry and self._oauth_manager:
+                    self.refresh_and_reset()
+                    return self.list_message_ids_page(
+                        page_token=page_token,
+                        query=query,
+                        max_results=max_results,
+                        include_spam_trash=include_spam_trash,
+                        _retry=False,
+                    )
+                raise GmailAuthorizationError("Gmail access is denied.") from exc
+            raise GmailProviderError("Failed to list Gmail message page.") from exc
+
+    def fetch_history_changes(
+        self,
+        start_history_id: str,
+        *,
+        max_results: int = 500,
+        _retry: bool = True,
+    ) -> tuple[list[str], list[str], str | None, bool]:
+        """Fetch message additions, label updates, and deletions since start_history_id.
+
+        Returns (upsert_ids, deleted_ids, latest_history_id, expired_404).
+        """
+        upsert_ids: list[str] = []
+        seen_upserts: set[str] = set()
+        deleted_ids: list[str] = []
+        seen_deletes: set[str] = set()
+        latest_history_id: str | None = start_history_id
+        page_token: str | None = None
+
+        try:
+            while True:
+                args: dict = {
+                    "userId": "me",
+                    "startHistoryId": str(start_history_id),
+                    "maxResults": max(1, min(max_results, 500)),
+                    "historyTypes": ["messageAdded", "messageDeleted", "labelAdded", "labelRemoved"],
+                }
+                if page_token:
+                    args["pageToken"] = page_token
+                resp = self._gmail.users().history().list(**args).execute()
+                if resp.get("historyId"):
+                    latest_history_id = str(resp["historyId"])
+
+                for record in resp.get("history", []):
+                    for item in record.get("messagesAdded", []):
+                        mid = (item.get("message") or {}).get("id")
+                        if mid and mid not in seen_upserts:
+                            seen_upserts.add(mid)
+                            upsert_ids.append(mid)
+                    for item in record.get("labelAdded", []):
+                        mid = (item.get("message") or {}).get("id")
+                        if mid and mid not in seen_upserts:
+                            seen_upserts.add(mid)
+                            upsert_ids.append(mid)
+                    for item in record.get("labelRemoved", []):
+                        mid = (item.get("message") or {}).get("id")
+                        if mid and mid not in seen_upserts:
+                            seen_upserts.add(mid)
+                            upsert_ids.append(mid)
+                    for item in record.get("messagesDeleted", []):
+                        mid = (item.get("message") or {}).get("id")
+                        if mid and mid not in seen_deletes:
+                            seen_deletes.add(mid)
+                            deleted_ids.append(mid)
+
+                page_token = resp.get("nextPageToken")
+                if not page_token or len(upsert_ids) >= max_results:
+                    break
+
+            # Remove IDs that were subsequently deleted
+            if seen_deletes:
+                upsert_ids = [mid for mid in upsert_ids if mid not in seen_deletes]
+            return upsert_ids, deleted_ids, latest_history_id, False
+        except Exception as exc:
+            status = getattr(getattr(exc, "resp", None), "status", None)
+            if status == 404:
+                return [], [], None, True
+            if status in {401, 403}:
+                if _retry and self._oauth_manager:
+                    self.refresh_and_reset()
+                    return self.fetch_history_changes(start_history_id, max_results=max_results, _retry=False)
+                raise GmailAuthorizationError("Gmail access is denied.") from exc
+            raise GmailProviderError("Failed to fetch Gmail history changes.") from exc

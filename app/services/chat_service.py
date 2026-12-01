@@ -133,25 +133,66 @@ class ChatService:
 
         emails = request_context.get("email_results", [])
         resp = request_context.get("response", "")
+        cleaned_resp, parsed_choices = self._extract_choices(resp)
+
         if emails:
-            if not resp or resp == "I couldn't complete that request right now. Please try again.":
+            if not cleaned_resp or cleaned_resp == "I couldn't complete that request right now. Please try again.":
                 count = len(emails)
-                request_context["response"] = f"Here {'is the' if count == 1 else f'are the {count}'} email{'s' if count != 1 else ''} found in your mailbox:"
+                cleaned_resp = f"Here {'is the' if count == 1 else f'are the {count}'} email{'s' if count != 1 else ''} found in your mailbox:"
             else:
-                request_context["response"] = self._clean_card_response(resp, len(emails))
+                cleaned_resp = self._clean_card_response(cleaned_resp, len(emails))
+
+        referenced_ids = list(request_context.get("referenced_email_ids") or [])
+        if referenced_ids and not emails and not parsed_choices:
+            parsed_choices = [
+                {"label": "Yes, show emails", "prompt": "Yes, show me those emails"},
+                {"label": "No, thanks", "prompt": "No thanks, that summary is enough"},
+            ]
+            if request_context.get("knowledge_older_available"):
+                parsed_choices.append({"label": "Check older", "prompt": "Check older emails about this"})
+
+        request_context["response"] = cleaned_resp
+        request_context["suggested_choices"] = parsed_choices
+        request_context["referenced_email_ids"] = referenced_ids
 
         # Record conversation turn into persistent background memory (non-blocking)
-        final_resp = request_context.get("response", "")
-        if self.memory_service and final_resp and raw_msg and not request.get("skip_memory"):
+        if self.memory_service and cleaned_resp and raw_msg and not request.get("skip_memory"):
             self.memory_service.record_turn_async(
                 user_email=user_email,
                 user_message=raw_msg,
-                agent_response=final_resp,
+                agent_response=cleaned_resp,
             )
 
         request_context.pop("tool_calls", None)
         request_context.pop("messages", None)
         return request_context
+
+    @staticmethod
+    def _extract_choices(text: str) -> tuple[str, list[dict[str, str]]]:
+        import re
+        if not text:
+            return "", []
+        pattern = re.compile(r"\[\[\s*CHOICES\s*:\s*(.*?)\s*\]\]", re.IGNORECASE | re.DOTALL)
+        choices: list[dict[str, str]] = []
+        match = pattern.search(text)
+        if match:
+            raw_block = match.group(1).strip()
+            for part in raw_block.split(";;"):
+                item = part.strip()
+                if not item:
+                    continue
+                if "|" in item:
+                    lbl, prm = item.split("|", 1)
+                else:
+                    lbl, prm = item, item
+                lbl = lbl.strip()[:60]
+                prm = prm.strip()[:300]
+                if lbl and prm:
+                    choices.append({"label": lbl, "prompt": prm})
+                if len(choices) >= 6:
+                    break
+        cleaned = pattern.sub("", text).strip()
+        return cleaned, choices
 
     @staticmethod
     def _clean_card_response(text: str, email_count: int) -> str:
@@ -194,6 +235,9 @@ class ChatService:
             "tool_call_count": 0,
             "email_results": [],
             "email_reviews": [],
+            "referenced_email_ids": [],
+            "suggested_choices": [],
+            "knowledge_older_available": False,
         }
 
     def _ask_gemini(self, request_context: dict[str, Any]) -> dict[str, Any]:
@@ -201,6 +245,7 @@ class ChatService:
         instruction = build_agent_system_prompt(
             current_email_id=request_context.get("current_email_id"),
             selected_email_id=request_context.get("selected_email_id"),
+            context_email_ids=request_context.get("referenced_email_ids") or request_context.get("context_email_ids"),
             memories=request_context.get("memories"),
         )
         turn = None
@@ -293,6 +338,8 @@ class ChatService:
         messages = list(request_context.get("messages", []))
         results = list(request_context.get("email_results", []))
         reviews = list(request_context.get("email_reviews", []))
+        referenced_ids = list(request_context.get("referenced_email_ids", []))
+        older_available = bool(request_context.get("knowledge_older_available", False))
         current_id = request_context.get("current_email_id")
         clear_current = False
         used_recent_window = False
@@ -306,6 +353,8 @@ class ChatService:
                     "response": "I reached the safe limit for this request. Please try a smaller or more specific request.",
                     "email_results": results,
                     "email_reviews": reviews,
+                    "referenced_email_ids": referenced_ids,
+                    "knowledge_older_available": older_available,
                     "current_email_id": current_id,
                 }
             outcome = self.toolset.execute(call.name, call.arguments, request_context)
@@ -327,12 +376,17 @@ class ChatService:
                     "response": error_msg,
                     "email_results": results,
                     "email_reviews": reviews,
+                    "referenced_email_ids": referenced_ids,
+                    "knowledge_older_available": older_available,
                     "current_email_id": current_id,
                     "used_recent_window": used_recent_window,
                     "auth_required": auth_expired,
                 }
             count += 1
             used_recent_window = used_recent_window or outcome.used_recent_window
+            if outcome.data.get("matched_ids"):
+                referenced_ids = list(outcome.data.get("matched_ids") or [])
+                older_available = older_available or bool(outcome.data.get("older_available"))
             messages.append(types.Content(role="user", parts=[types.Part.from_function_response(
                 name=call.name, response=outcome.data,
             )]))
@@ -341,6 +395,8 @@ class ChatService:
                 reviews = outcome.reviews
                 current_id = outcome.current_email_id
                 clear_current = outcome.clear_current_email
+                if outcome.emails:
+                    referenced_ids = [e.id for e in outcome.emails]
             elif outcome.reviews:
                 reviews = outcome.reviews
             if outcome.current_email_id:
@@ -353,6 +409,8 @@ class ChatService:
             "tool_call_count": count,
             "email_results": results,
             "email_reviews": reviews,
+            "referenced_email_ids": referenced_ids,
+            "knowledge_older_available": older_available,
             "current_email_id": current_id,
             "clear_current_email": clear_current,
             "used_recent_window": used_recent_window,

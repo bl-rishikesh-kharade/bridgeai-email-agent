@@ -104,7 +104,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
         <div className="composer-foot">
           <span className="privacy-inline">
             <ShieldCheck size={12} />
-            <span>Real-time Gmail access · Never stored</span>
+            <span>Lightweight summary index only · Raw emails stay in Gmail</span>
           </span>
           <span className="composer-meta">
             <span className="keyboard-hint">Enter to send · </span>

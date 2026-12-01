@@ -17,6 +17,7 @@ class AgentChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
     filter_id: ChatFilterId | None = None
     selected_email_id: str | None = Field(default=None, max_length=256)
+    context_email_ids: list[str] = Field(default_factory=list, max_length=50)
     history: list[ChatHistoryTurn] = Field(default_factory=list, max_length=20)
 
 
@@ -36,10 +37,17 @@ class ChatEmailOption(BaseModel):
     action_items: list[str] = Field(default_factory=list, max_length=10)
 
 
+class SuggestedChoice(BaseModel):
+    label: str = Field(min_length=1, max_length=60)
+    prompt: str = Field(min_length=1, max_length=300)
+
+
 class AgentChatResponse(BaseModel):
     response: str
     current_email_id: str | None = None
     email_options: list[ChatEmailOption] = Field(default_factory=list)
+    suggested_choices: list[SuggestedChoice] = Field(default_factory=list)
+    referenced_email_ids: list[str] = Field(default_factory=list)
     used_recent_window: bool = False
     auth_required: bool = False
 

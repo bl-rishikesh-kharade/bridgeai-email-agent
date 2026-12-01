@@ -7,6 +7,7 @@ class Email(BaseModel):
     provider_message_id: str
     thread_id: str | None = None
     sender: str = Field(min_length=1, max_length=320)
+    sender_name: str | None = None
     receiver: str = Field(min_length=1, max_length=320)
     subject: str
     body: str

@@ -145,6 +145,14 @@ function App() {
     void checkAuth();
   }, []);
 
+  useEffect(() => {
+    if (!auth?.connected) return;
+    const timer = window.setTimeout(() => {
+      void fetch("/api/sync/now", { method: "POST" }).catch(() => {});
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [auth?.connected]);
+
   // Sync messages to browser sessionStorage so Ctrl+R preserves the active chat
   useEffect(() => {
     try {
@@ -308,6 +316,11 @@ function App() {
       text: m.text,
     }));
 
+    const latestWithIds = [...messages]
+      .reverse()
+      .find((m) => m.role === "assistant" && m.referencedEmailIds && m.referencedEmailIds.length > 0);
+    const contextEmailIds = latestWithIds?.referencedEmailIds || [];
+
     setMessages((current) => [
       ...current,
       {
@@ -327,7 +340,12 @@ function App() {
       const response = await fetch("/agent/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: clean, filter_id: filterId, history: historyPayload }),
+        body: JSON.stringify({
+          message: clean,
+          filter_id: filterId,
+          context_email_ids: contextEmailIds,
+          history: historyPayload,
+        }),
         signal: abortController.signal,
       });
       clearTimeout(timeoutId);
@@ -358,6 +376,8 @@ function App() {
           text: data.response || "I couldn't complete that request.",
           time: new Date(),
           emailOptions: data.email_options,
+          suggestedChoices: data.suggested_choices,
+          referencedEmailIds: data.referenced_email_ids,
         },
       ]);
     } catch (caught) {
@@ -525,14 +545,14 @@ function App() {
 
               <div className="empty-footer">
                 <ShieldCheck size={12} />
-                <span>Real-time Gmail access · Never stored</span>
+                <span>Lightweight summary index only · Raw emails stay in Gmail</span>
               </div>
             </>
           ) : (
             <>
               <div className="chat-body" ref={chatBodyRef}>
                 <div className="message-list">
-                  {messages.map((message) => (
+                  {messages.map((message, idx) => (
                     <article className={`message-row ${message.role}`} key={message.id}>
                       {message.role === "assistant" && (
                         <div className="message-avatar" aria-hidden="true">
@@ -549,6 +569,25 @@ function App() {
                             message.text
                           )}
                         </div>
+
+                        {message.role === "assistant" &&
+                          idx === messages.length - 1 &&
+                          message.suggestedChoices &&
+                          message.suggestedChoices.length > 0 && (
+                            <div className="choice-pills" role="group" aria-label="Suggested follow-up choices">
+                              {message.suggestedChoices.map((choice) => (
+                                <button
+                                  key={`${message.id}-${choice.label}`}
+                                  type="button"
+                                  className="choice-pill"
+                                  disabled={busy}
+                                  onClick={() => void submitMessage(choice.prompt)}
+                                >
+                                  <span>{choice.label}</span>
+                                </button>
+                              ))}
+                            </div>
+                          )}
 
                         {message.emailOptions && message.emailOptions.length > 0 && (
                           <div className="email-options-container">

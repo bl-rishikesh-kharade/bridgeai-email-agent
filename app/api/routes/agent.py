@@ -33,6 +33,7 @@ def build_router(chat_service, email_provider, oauth_manager=None):
                 "message": request.message,
                 "filter_id": request.filter_id,
                 "selected_email_id": request.selected_email_id,
+                "context_email_ids": request.context_email_ids,
                 "history": [turn.model_dump() for turn in request.history],
                 "email_provider": active_provider,
                 "user_email": user_email,
@@ -52,6 +53,8 @@ def build_router(chat_service, email_provider, oauth_manager=None):
                 current_email_id=result.get("current_email_id"),
                 used_recent_window=result.get("used_recent_window", False),
                 auth_required=result.get("auth_required", False),
+                suggested_choices=result.get("suggested_choices", []),
+                referenced_email_ids=result.get("referenced_email_ids", []),
                 email_options=[
                     {
                         "id": email.id,

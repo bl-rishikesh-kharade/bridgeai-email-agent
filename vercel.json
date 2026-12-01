@@ -45,5 +45,11 @@
         "service": "app"
       }
     }
+  ],
+  "crons": [
+    {
+      "path": "/api/sync/cron",
+      "schedule": "0 8 * * *"
+    }
   ]
 }

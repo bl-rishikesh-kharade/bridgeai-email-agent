@@ -13,6 +13,7 @@ from app.core.session import (
 )
 from app.integrations.google.oauth import GoogleOAuthError
 from app.integrations.email.gmail_provider import GmailEmailProvider, GmailProviderError
+from app.services.email_index_service import email_index_service
 
 
 def build_router(oauth_manager, email_provider):
@@ -105,6 +106,9 @@ def build_router(oauth_manager, email_provider):
                     import logging
                     logging.getLogger(__name__).warning("Could not fetch user email during callback: %s", exc)
 
+            if token_dict.get("email") and token_dict.get("refresh_token"):
+                email_index_service.save_user_credentials(token_dict["email"], token_dict)
+
             response = RedirectResponse(url="/", status_code=303)
             response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate, max-age=0"
             response.headers["Pragma"] = "no-cache"
@@ -125,15 +129,35 @@ def build_router(oauth_manager, email_provider):
         try:
             return_url = str(request.base_url)
             oauth_manager.connect(return_url=return_url)
-            return {"connected": True, "email": email_provider.get_account_email()}
+            email_addr = email_provider.get_account_email()
+            if email_addr and oauth_manager.token_path.is_file():
+                try:
+                    import json
+                    token_dict = json.loads(oauth_manager.token_path.read_text(encoding="utf-8"))
+                    if token_dict.get("refresh_token"):
+                        email_index_service.save_user_credentials(email_addr, token_dict)
+                except Exception:
+                    pass
+            return {"connected": True, "email": email_addr}
         except (GoogleOAuthError, GmailProviderError) as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @router.post("/disconnect")
-    def disconnect(response: Response):
+    def disconnect(request: Request, response: Response):
         """Disconnect and clear both session cookies and local authorization."""
+        auth_cookie = request.cookies.get(SESSION_COOKIE_NAME)
+        if auth_cookie:
+            token_data = decode_session_token(auth_cookie)
+            if token_data and token_data.get("email"):
+                email_index_service.clear_user_credentials(token_data["email"])
         clear_session_cookie(response)
         response.delete_cookie("bridgeai_code_verifier", path="/")
+        try:
+            acct = email_provider.get_account_email()
+            if acct:
+                email_index_service.clear_user_credentials(acct)
+        except Exception:
+            pass
         try:
             oauth_manager.disconnect()
         except Exception:

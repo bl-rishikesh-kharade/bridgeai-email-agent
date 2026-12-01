@@ -1,0 +1,804 @@
+"""Lightweight Email Knowledge Index & Sync Service (PostgreSQL + pgvector).
+
+Stores ONLY compact metadata, extracted 1-2 sentence takeaways, topic tags, and
+768-dim semantic embeddings. Raw email bodies stay strictly in Gmail.
+"""
+
+from datetime import datetime, timedelta, timezone
+import re
+import threading
+from typing import Any
+
+from app.core.config import settings
+from app.core.crypto import decrypt_json, encrypt_json
+from app.core.logger import log_event, logger
+from app.services.email_summary import extract_clean_summary, extract_meeting_url
+
+try:
+    import psycopg2
+    from psycopg2.extras import execute_values
+    from pgvector.psycopg2 import register_vector
+    HAS_POSTGRES = True
+except ImportError:
+    HAS_POSTGRES = False
+
+try:
+    from google import genai
+    from google.genai import types
+    HAS_GENAI = True
+except ImportError:
+    HAS_GENAI = False
+
+EMBEDDING_DIM = 768
+EMBEDDING_MODEL = "gemini-embedding-001"
+_BOILERPLATE_SUBJ_PREFIX = re.compile(r"^(?:(?:re|fw|fwd)\s*:\s*)+", re.IGNORECASE)
+
+
+def _derive_sender_name(sender_email: str, sender_name: str | None = None) -> str:
+    if sender_name and sender_name.strip():
+        return sender_name.strip()[:250]
+    local = (sender_email or "").split("@")[0]
+    cleaned = re.sub(r"[._-]+", " ", local).strip()
+    return cleaned.title()[:250] if cleaned else "Unknown"
+
+
+def _extract_topic_keywords(subject: str | None) -> str:
+    if not subject:
+        return ""
+    stripped = _BOILERPLATE_SUBJ_PREFIX.sub("", subject).strip()
+    return stripped[:300]
+
+
+def _build_embedding_text(
+    *,
+    subject: str,
+    sender_name: str,
+    sender_email: str,
+    compact_summary: str,
+) -> str:
+    parts = []
+    if subject:
+        parts.append(f"Subject: {subject}")
+    if sender_name or sender_email:
+        parts.append(f"From: {sender_name} ({sender_email})")
+    if compact_summary:
+        parts.append(f"Summary: {compact_summary}")
+    return " | ".join(parts)[:1800]
+
+
+class EmailIndexService:
+    """Manages lightweight email summary indexing, incremental Gmail delta sync, and hybrid search."""
+
+    def __init__(self, database_url: str | None = None):
+        self.database_url = database_url if database_url is not None else settings.database_url
+        self._client: Any = None
+        self._sync_locks: dict[str, threading.Lock] = {}
+        self._global_lock = threading.Lock()
+        self._initialized = False
+        if self.database_url and HAS_POSTGRES:
+            self._ensure_schema()
+
+    def is_available(self) -> bool:
+        return bool(self.database_url and HAS_POSTGRES)
+
+    def _get_lock(self, user_email: str) -> threading.Lock:
+        with self._global_lock:
+            if user_email not in self._sync_locks:
+                self._sync_locks[user_email] = threading.Lock()
+            return self._sync_locks[user_email]
+
+    def _get_genai_client(self):
+        if self._client is None and HAS_GENAI:
+            api_key = settings.gemini_api_key
+            self._client = genai.Client(api_key=api_key) if api_key else genai.Client()
+        return self._client
+
+    def _get_connection(self):
+        if not self.is_available():
+            return None
+        conn = psycopg2.connect(self.database_url)
+        try:
+            register_vector(conn)
+        except Exception:
+            pass
+        return conn
+
+    def _ensure_schema(self) -> None:
+        try:
+            with self._get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("CREATE EXTENSION IF NOT EXISTS vector;")
+                    cur.execute(f"""
+                        CREATE TABLE IF NOT EXISTS email_index (
+                            id BIGSERIAL PRIMARY KEY,
+                            user_email VARCHAR(255) NOT NULL,
+                            gmail_message_id VARCHAR(255) NOT NULL,
+                            thread_id VARCHAR(255),
+                            sender_name VARCHAR(255),
+                            sender_email VARCHAR(255),
+                            subject TEXT,
+                            received_at TIMESTAMP WITH TIME ZONE,
+                            labels TEXT[],
+                            is_unread BOOLEAN DEFAULT FALSE,
+                            has_meeting_link BOOLEAN DEFAULT FALSE,
+                            compact_summary TEXT,
+                            topic_keywords TEXT,
+                            embedding vector({EMBEDDING_DIM}),
+                            updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                            UNIQUE (user_email, gmail_message_id)
+                        );
+                        CREATE INDEX IF NOT EXISTS idx_email_index_user_recency
+                            ON email_index(user_email, received_at DESC);
+                        CREATE INDEX IF NOT EXISTS idx_email_index_sender
+                            ON email_index(user_email, LOWER(sender_email), LOWER(sender_name));
+
+                        CREATE TABLE IF NOT EXISTS mailbox_sync_state (
+                            user_email VARCHAR(255) PRIMARY KEY,
+                            encrypted_credentials TEXT,
+                            last_history_id VARCHAR(128),
+                            backfill_page_token TEXT,
+                            backfill_completed BOOLEAN DEFAULT FALSE,
+                            indexed_count INTEGER DEFAULT 0,
+                            last_synced_at TIMESTAMP WITH TIME ZONE,
+                            updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+                        );
+                    """)
+                conn.commit()
+            self._initialized = True
+            log_event("email_index.schema.initialized")
+        except Exception as exc:
+            logger.warning("Could not initialize email_index schema: %s", exc)
+
+    def generate_embeddings_batch(self, texts: list[str]) -> list[list[float] | None]:
+        """Generate 768-dim embeddings in chunks of 50 with graceful per-item fallback."""
+        if not texts:
+            return []
+        client = self._get_genai_client()
+        if not client:
+            return [None] * len(texts)
+
+        results: list[list[float] | None] = [None] * len(texts)
+        chunk_size = 50
+        for start in range(0, len(texts), chunk_size):
+            chunk = [t.strip()[:1800] if t and t.strip() else "empty" for t in texts[start : start + chunk_size]]
+            try:
+                res = client.models.embed_content(
+                    model=EMBEDDING_MODEL,
+                    contents=chunk,
+                    config=types.EmbedContentConfig(output_dimensionality=EMBEDDING_DIM),
+                )
+                if res and res.embeddings and len(res.embeddings) == len(chunk):
+                    for offset, emb in enumerate(res.embeddings):
+                        results[start + offset] = emb.values
+                    continue
+            except Exception as exc:
+                logger.debug("Batch embedding chunk failed, falling back to single items: %s", exc)
+
+            for offset, single_text in enumerate(chunk):
+                try:
+                    res = client.models.embed_content(
+                        model=EMBEDDING_MODEL,
+                        contents=single_text,
+                        config=types.EmbedContentConfig(output_dimensionality=EMBEDDING_DIM),
+                    )
+                    if res and res.embeddings:
+                        results[start + offset] = res.embeddings[0].values
+                except Exception:
+                    results[start + offset] = None
+        return results
+
+    def save_user_credentials(self, user_email: str, token_data: dict[str, Any]) -> bool:
+        """Persist encrypted OAuth credentials so background sync works while user is offline."""
+        if not self.is_available() or not user_email or not token_data:
+            return False
+        if not token_data.get("refresh_token"):
+            # Only overwrite/store if we have a refresh token (or update existing row if absent)
+            pass
+        try:
+            encrypted = encrypt_json(token_data)
+            with self._get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO mailbox_sync_state (user_email, encrypted_credentials, updated_at)
+                        VALUES (%s, %s, CURRENT_TIMESTAMP)
+                        ON CONFLICT (user_email) DO UPDATE SET
+                            encrypted_credentials = EXCLUDED.encrypted_credentials,
+                            updated_at = CURRENT_TIMESTAMP;
+                        """,
+                        (user_email, encrypted),
+                    )
+                conn.commit()
+            return True
+        except Exception as exc:
+            logger.warning("Failed to save encrypted sync credentials: %s", exc)
+            return False
+
+    def load_user_credentials(self, user_email: str) -> dict[str, Any] | None:
+        if not self.is_available() or not user_email:
+            return None
+        try:
+            with self._get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT encrypted_credentials FROM mailbox_sync_state WHERE user_email = %s;",
+                        (user_email,),
+                    )
+                    row = cur.fetchone()
+            if not row or not row[0]:
+                return None
+            return decrypt_json(row[0])
+        except Exception as exc:
+            logger.debug("Could not load credentials for %s: %s", user_email, exc)
+            return None
+
+    def clear_user_credentials(self, user_email: str) -> None:
+        if not self.is_available() or not user_email:
+            return
+        try:
+            with self._get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE mailbox_sync_state SET encrypted_credentials = NULL WHERE user_email = %s;",
+                        (user_email,),
+                    )
+                conn.commit()
+        except Exception:
+            pass
+
+    def list_sync_accounts(self) -> list[dict[str, Any]]:
+        """Return all user emails that have stored encrypted credentials for cron background sync."""
+        if not self.is_available():
+            return []
+        try:
+            with self._get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT user_email, encrypted_credentials, last_history_id,
+                               backfill_page_token, backfill_completed, last_synced_at
+                        FROM mailbox_sync_state
+                        WHERE encrypted_credentials IS NOT NULL;
+                        """
+                    )
+                    rows = cur.fetchall()
+            accounts = []
+            for r in rows:
+                creds = decrypt_json(r[1])
+                if creds:
+                    accounts.append({
+                        "user_email": r[0],
+                        "token_data": creds,
+                        "last_history_id": r[2],
+                        "backfill_page_token": r[3],
+                        "backfill_completed": bool(r[4]),
+                        "last_synced_at": r[5],
+                    })
+            return accounts
+        except Exception as exc:
+            logger.warning("Failed to list sync accounts: %s", exc)
+            return []
+
+    def get_sync_state(self, user_email: str) -> dict[str, Any]:
+        if not self.is_available() or not user_email:
+            return {
+                "last_history_id": None,
+                "backfill_page_token": None,
+                "backfill_completed": False,
+                "indexed_count": 0,
+                "last_synced_at": None,
+            }
+        try:
+            with self._get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT last_history_id, backfill_page_token, backfill_completed,
+                               indexed_count, last_synced_at
+                        FROM mailbox_sync_state
+                        WHERE user_email = %s;
+                        """,
+                        (user_email,),
+                    )
+                    row = cur.fetchone()
+            if not row:
+                return {
+                    "last_history_id": None,
+                    "backfill_page_token": None,
+                    "backfill_completed": False,
+                    "indexed_count": 0,
+                    "last_synced_at": None,
+                }
+            return {
+                "last_history_id": row[0],
+                "backfill_page_token": row[1],
+                "backfill_completed": bool(row[2]),
+                "indexed_count": int(row[3] or 0),
+                "last_synced_at": row[4],
+            }
+        except Exception:
+            return {
+                "last_history_id": None,
+                "backfill_page_token": None,
+                "backfill_completed": False,
+                "indexed_count": 0,
+                "last_synced_at": None,
+            }
+
+    def _update_sync_state(
+        self,
+        user_email: str,
+        *,
+        last_history_id: str | None = None,
+        backfill_page_token: str | None = None,
+        update_backfill_token: bool = False,
+        backfill_completed: bool | None = None,
+    ) -> None:
+        if not self.is_available() or not user_email:
+            return
+        try:
+            with self._get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT COUNT(*) FROM email_index WHERE user_email = %s;",
+                        (user_email,),
+                    )
+                    total_count = int(cur.fetchone()[0])
+                    cur.execute(
+                        """
+                        INSERT INTO mailbox_sync_state (
+                            user_email, last_history_id, backfill_page_token,
+                            backfill_completed, indexed_count, last_synced_at, updated_at
+                        )
+                        VALUES (%s, %s, %s, %s, %s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                        ON CONFLICT (user_email) DO UPDATE SET
+                            last_history_id = COALESCE(%s, mailbox_sync_state.last_history_id),
+                            backfill_page_token = CASE WHEN %s THEN %s ELSE mailbox_sync_state.backfill_page_token END,
+                            backfill_completed = COALESCE(%s, mailbox_sync_state.backfill_completed),
+                            indexed_count = %s,
+                            last_synced_at = CURRENT_TIMESTAMP,
+                            updated_at = CURRENT_TIMESTAMP;
+                        """,
+                        (
+                            user_email,
+                            last_history_id,
+                            backfill_page_token,
+                            bool(backfill_completed) if backfill_completed is not None else False,
+                            total_count,
+                            last_history_id,
+                            update_backfill_token,
+                            backfill_page_token,
+                            backfill_completed,
+                            total_count,
+                        ),
+                    )
+                conn.commit()
+        except Exception as exc:
+            logger.warning("Failed to update mailbox_sync_state for %s: %s", user_email, exc)
+
+    def _get_existing_ids(self, user_email: str, message_ids: list[str]) -> set[str]:
+        if not self.is_available() or not message_ids:
+            return set()
+        try:
+            with self._get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT gmail_message_id FROM email_index
+                        WHERE user_email = %s AND gmail_message_id = ANY(%s);
+                        """,
+                        (user_email, message_ids),
+                    )
+                    return {r[0] for r in cur.fetchall()}
+        except Exception:
+            return set()
+
+    def index_emails(self, user_email: str, emails: list[Any]) -> int:
+        """Extract compact metadata + 1-2 sentence summaries + embeddings and upsert into PostgreSQL.
+
+        Raw email bodies are processed only in memory and NEVER stored in PostgreSQL.
+        """
+        if not self.is_available() or not user_email or not emails:
+            return 0
+
+        records = []
+        embed_inputs = []
+        for email in emails:
+            mid = getattr(email, "id", None)
+            if not mid:
+                continue
+            subject = (getattr(email, "subject", "") or "(no subject)")[:1000]
+            sender_email = (getattr(email, "sender", "") or "unknown")[:255]
+            sender_name = _derive_sender_name(sender_email, getattr(email, "sender_name", None))
+            body = getattr(email, "body", "") or ""
+            compact = extract_clean_summary(body, max_length=280, subject=subject)
+            if not compact:
+                compact = subject[:260]
+            has_meet = bool(extract_meeting_url(body))
+            labels = list(getattr(email, "labels", []) or [])
+            is_unread = not bool(getattr(email, "is_read", True)) or ("UNREAD" in labels)
+            received_at = getattr(email, "received_at", None)
+            topic_kw = _extract_topic_keywords(subject)
+
+            embed_inputs.append(
+                _build_embedding_text(
+                    subject=subject,
+                    sender_name=sender_name,
+                    sender_email=sender_email,
+                    compact_summary=compact,
+                )
+            )
+            records.append((
+                user_email,
+                str(mid),
+                getattr(email, "thread_id", None),
+                sender_name,
+                sender_email,
+                subject,
+                received_at,
+                labels,
+                is_unread,
+                has_meet,
+                compact,
+                topic_kw,
+            ))
+
+        if not records:
+            return 0
+
+        embeddings = self.generate_embeddings_batch(embed_inputs)
+        rows = [
+            (*rec, embeddings[idx])
+            for idx, rec in enumerate(records)
+        ]
+
+        try:
+            with self._get_connection() as conn:
+                with conn.cursor() as cur:
+                    execute_values(
+                        cur,
+                        """
+                        INSERT INTO email_index (
+                            user_email, gmail_message_id, thread_id, sender_name, sender_email,
+                            subject, received_at, labels, is_unread, has_meeting_link,
+                            compact_summary, topic_keywords, embedding
+                        ) VALUES %s
+                        ON CONFLICT (user_email, gmail_message_id) DO UPDATE SET
+                            thread_id = EXCLUDED.thread_id,
+                            sender_name = EXCLUDED.sender_name,
+                            sender_email = EXCLUDED.sender_email,
+                            subject = EXCLUDED.subject,
+                            received_at = COALESCE(EXCLUDED.received_at, email_index.received_at),
+                            labels = EXCLUDED.labels,
+                            is_unread = EXCLUDED.is_unread,
+                            has_meeting_link = EXCLUDED.has_meeting_link,
+                            compact_summary = EXCLUDED.compact_summary,
+                            topic_keywords = EXCLUDED.topic_keywords,
+                            embedding = COALESCE(EXCLUDED.embedding, email_index.embedding),
+                            updated_at = CURRENT_TIMESTAMP;
+                        """,
+                        rows,
+                        template="(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                    )
+                conn.commit()
+            log_event("email_index.upserted", user_email=user_email, count=len(rows))
+            return len(rows)
+        except Exception as exc:
+            logger.warning("Failed to upsert email_index rows: %s", exc)
+            return 0
+
+    def delete_emails(self, user_email: str, gmail_ids: list[str]) -> int:
+        if not self.is_available() or not user_email or not gmail_ids:
+            return 0
+        try:
+            with self._get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "DELETE FROM email_index WHERE user_email = %s AND gmail_message_id = ANY(%s);",
+                        (user_email, gmail_ids),
+                    )
+                    deleted = cur.rowcount
+                conn.commit()
+            return deleted
+        except Exception:
+            return 0
+
+    def sync_user_mailbox(
+        self,
+        user_email: str,
+        provider: Any,
+        *,
+        max_new: int = 100,
+        backfill_batch: int = 100,
+        min_interval_seconds: int = 60,
+        include_backfill: bool = True,
+    ) -> dict[str, Any]:
+        """Run incremental delta sync via Gmail historyId + one progressive backfill chunk."""
+        if not self.is_available() or not user_email or provider is None:
+            return {"synced": False, "indexed": 0}
+
+        if not hasattr(provider, "fetch_history_changes") or not hasattr(provider, "list_message_ids_page"):
+            return {"synced": False, "indexed": 0}
+
+        lock = self._get_lock(user_email)
+        if not lock.acquire(blocking=False):
+            return {"synced": False, "skipped_busy": True, "indexed": 0}
+
+        try:
+            state = self.get_sync_state(user_email)
+            last_synced = state.get("last_synced_at")
+            if min_interval_seconds > 0 and last_synced is not None:
+                now = datetime.now(timezone.utc)
+                if last_synced.tzinfo is None:
+                    last_synced = last_synced.replace(tzinfo=timezone.utc)
+                elapsed = (now - last_synced).total_seconds()
+                if elapsed < min_interval_seconds and state.get("indexed_count", 0) > 0:
+                    return {"synced": True, "throttled": True, "indexed": 0, **state}
+
+            indexed_total = 0
+            new_hist_id: str | None = None
+            last_hist_id = state.get("last_history_id")
+
+            # 1. Incremental Delta Sync for new/updated emails
+            if last_hist_id:
+                upsert_ids, deleted_ids, latest_hist, expired_404 = provider.fetch_history_changes(
+                    last_hist_id,
+                    max_results=max_new,
+                )
+                if expired_404:
+                    # Auto-recover cleanly if user was offline >7 days and Gmail expired historyId
+                    fallback_query = "newer_than:14d"
+                    if state.get("last_synced_at"):
+                        dt = state["last_synced_at"] - timedelta(days=1)
+                        fallback_query = f"after:{dt.strftime('%Y/%m/%d')}"
+                    recover_ids, _ = provider.list_message_ids_page(
+                        query=fallback_query,
+                        max_results=max_new,
+                        include_spam_trash=False,
+                    )
+                    if recover_ids:
+                        emails = provider.fetch_emails_by_ids(recover_ids[:max_new])
+                        indexed_total += self.index_emails(user_email, emails)
+                    new_hist_id = provider.get_profile_history_id()
+                else:
+                    if deleted_ids:
+                        self.delete_emails(user_email, deleted_ids)
+                    if upsert_ids:
+                        emails = provider.fetch_emails_by_ids(upsert_ids[:max_new])
+                        indexed_total += self.index_emails(user_email, emails)
+                    new_hist_id = latest_hist or last_hist_id
+            else:
+                new_hist_id = provider.get_profile_history_id()
+
+            # 2. Progressive All-Email Historical Backfill (newest-first, 1 chunk per call)
+            update_backfill_token = False
+            next_token = state.get("backfill_page_token")
+            backfill_done = state.get("backfill_completed", False)
+
+            if include_backfill and not backfill_done:
+                page_ids, next_page_token = provider.list_message_ids_page(
+                    page_token=next_token,
+                    max_results=backfill_batch,
+                    include_spam_trash=False,
+                )
+                if page_ids:
+                    already = self._get_existing_ids(user_email, page_ids)
+                    missing_ids = [mid for mid in page_ids if mid not in already]
+                    if missing_ids:
+                        emails = provider.fetch_emails_by_ids(missing_ids)
+                        indexed_total += self.index_emails(user_email, emails)
+                next_token = next_page_token
+                update_backfill_token = True
+                backfill_done = next_page_token is None
+
+            self._update_sync_state(
+                user_email,
+                last_history_id=new_hist_id,
+                backfill_page_token=next_token,
+                update_backfill_token=update_backfill_token,
+                backfill_completed=backfill_done,
+            )
+            updated_state = self.get_sync_state(user_email)
+            return {
+                "synced": True,
+                "indexed": indexed_total,
+                **updated_state,
+            }
+        except Exception as exc:
+            logger.warning("Mailbox sync failed for %s: %s", user_email, exc)
+            return {"synced": False, "indexed": 0, "error": str(exc)}
+        finally:
+            lock.release()
+
+    def on_demand_catchup(
+        self,
+        user_email: str,
+        provider: Any,
+        *,
+        topic_query: str | None = None,
+        sender: str | None = None,
+        days_back: int | None = None,
+        limit: int = 40,
+    ) -> int:
+        """Fetch and index a specific older window/person/topic on-demand if backfill hasn't reached it yet."""
+        if not self.is_available() or provider is None:
+            return 0
+        state = self.get_sync_state(user_email)
+        if state.get("backfill_completed"):
+            return 0
+
+        terms = []
+        if sender:
+            terms.append(f'from:"{sender.strip()}"')
+        if topic_query:
+            clean_t = " ".join(topic_query.split())[:80]
+            if clean_t:
+                terms.append(clean_t)
+        if days_back and days_back > 0:
+            after_dt = datetime.now(timezone.utc) - timedelta(days=days_back)
+            terms.append(f"after:{after_dt.strftime('%Y/%m/%d')}")
+        gmail_q = " ".join(terms).strip()
+        if not gmail_q:
+            return 0
+
+        try:
+            emails = provider.list_emails(min(limit, 50), query=gmail_q, include_spam_trash=False)
+            if not emails:
+                return 0
+            return self.index_emails(user_email, emails)
+        except Exception as exc:
+            logger.debug("On-demand catchup skipped: %s", exc)
+            return 0
+
+    def search_index(
+        self,
+        user_email: str,
+        *,
+        topic_query: str | None = None,
+        sender: str | None = None,
+        days_back: int | None = None,
+        limit: int = 15,
+        exclude_senders: list[str] | None = None,
+        exclude_keywords: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Hybrid search combining PostgreSQL sender/keyword/date filters + pgvector semantic similarity."""
+        if not self.is_available() or not user_email:
+            return {"matches": [], "older_available": False, "indexed_count": 0}
+
+        where_clauses = ["user_email = %s"]
+        params: list[Any] = [user_email]
+
+        if sender and sender.strip():
+            s_pat = f"%{sender.strip().lower()}%"
+            where_clauses.append(
+                "(LOWER(COALESCE(sender_name, '')) LIKE %s OR LOWER(COALESCE(sender_email, '')) LIKE %s)"
+            )
+            params.extend([s_pat, s_pat])
+
+        # Exclusions
+        for ex_sender in exclude_senders or []:
+            if ex_sender and ex_sender.strip():
+                pat = f"%{ex_sender.strip().lower()}%"
+                where_clauses.append(
+                    "LOWER(COALESCE(sender_name, '') || ' ' || COALESCE(sender_email, '')) NOT LIKE %s"
+                )
+                params.append(pat)
+
+        for ex_kw in exclude_keywords or []:
+            if ex_kw and ex_kw.strip():
+                pat = f"%{ex_kw.strip().lower()}%"
+                where_clauses.append(
+                    "LOWER(COALESCE(subject, '') || ' ' || COALESCE(compact_summary, '')) NOT LIKE %s"
+                )
+                params.append(pat)
+
+        base_where = " AND ".join(where_clauses)
+        date_clause = ""
+        date_params: list[Any] = []
+        if days_back and days_back > 0:
+            cutoff = datetime.now(timezone.utc) - timedelta(days=days_back)
+            date_clause = " AND received_at >= %s"
+            date_params = [cutoff]
+
+        query_vec = None
+        clean_topic = (topic_query or "").strip()
+        if clean_topic:
+            vecs = self.generate_embeddings_batch([clean_topic])
+            query_vec = vecs[0] if vecs else None
+
+        try:
+            with self._get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT COUNT(*) FROM email_index WHERE user_email = %s;", (user_email,))
+                    indexed_count = int(cur.fetchone()[0])
+
+                    older_available = False
+                    if days_back and days_back > 0:
+                        cutoff = datetime.now(timezone.utc) - timedelta(days=days_back)
+                        cur.execute(
+                            f"SELECT EXISTS(SELECT 1 FROM email_index WHERE {base_where} AND received_at < %s);",
+                            [*params, cutoff],
+                        )
+                        older_available = bool(cur.fetchone()[0])
+
+                    if query_vec and clean_topic:
+                        kw_pat = f"%{clean_topic.lower()}%"
+                        # Combine exact keyword/subject match boost + semantic similarity
+                        cur.execute(
+                            f"""
+                            SELECT gmail_message_id, thread_id, sender_name, sender_email, subject,
+                                   received_at, labels, is_unread, has_meeting_link,
+                                   compact_summary, topic_keywords,
+                                   CASE
+                                       WHEN LOWER(COALESCE(subject, '') || ' ' || COALESCE(compact_summary, '') || ' ' || COALESCE(topic_keywords, '')) LIKE %s THEN 0.35
+                                       ELSE 0.0
+                                   END + COALESCE(1 - (embedding <=> %s::vector), 0.0) AS score
+                            FROM email_index
+                            WHERE {base_where}{date_clause}
+                              AND (
+                                  LOWER(COALESCE(subject, '') || ' ' || COALESCE(compact_summary, '') || ' ' || COALESCE(topic_keywords, '')) LIKE %s
+                                  OR (embedding IS NOT NULL AND (1 - (embedding <=> %s::vector)) >= 0.42)
+                              )
+                            ORDER BY score DESC, received_at DESC NULLS LAST
+                            LIMIT %s;
+                            """,
+                            [kw_pat, query_vec, *params, *date_params, kw_pat, query_vec, limit],
+                        )
+                    elif clean_topic:
+                        kw_pat = f"%{clean_topic.lower()}%"
+                        cur.execute(
+                            f"""
+                            SELECT gmail_message_id, thread_id, sender_name, sender_email, subject,
+                                   received_at, labels, is_unread, has_meeting_link,
+                                   compact_summary, topic_keywords, 1.0 AS score
+                            FROM email_index
+                            WHERE {base_where}{date_clause}
+                              AND LOWER(COALESCE(subject, '') || ' ' || COALESCE(compact_summary, '') || ' ' || COALESCE(topic_keywords, '')) LIKE %s
+                            ORDER BY received_at DESC NULLS LAST
+                            LIMIT %s;
+                            """,
+                            [*params, *date_params, kw_pat, limit],
+                        )
+                    else:
+                        cur.execute(
+                            f"""
+                            SELECT gmail_message_id, thread_id, sender_name, sender_email, subject,
+                                   received_at, labels, is_unread, has_meeting_link,
+                                   compact_summary, topic_keywords, 1.0 AS score
+                            FROM email_index
+                            WHERE {base_where}{date_clause}
+                            ORDER BY received_at DESC NULLS LAST
+                            LIMIT %s;
+                            """,
+                            [*params, *date_params, limit],
+                        )
+                    rows = cur.fetchall()
+
+            matches = []
+            for r in rows:
+                matches.append({
+                    "gmail_message_id": r[0],
+                    "thread_id": r[1],
+                    "sender_name": r[2],
+                    "sender_email": r[3],
+                    "subject": r[4],
+                    "received_at": r[5].isoformat() if r[5] else None,
+                    "labels": r[6] or [],
+                    "is_unread": bool(r[7]),
+                    "has_meeting_link": bool(r[8]),
+                    "compact_summary": r[9],
+                    "topic_keywords": r[10],
+                    "score": round(float(r[11]), 3),
+                })
+
+            return {
+                "matches": matches,
+                "older_available": older_available,
+                "indexed_count": indexed_count,
+            }
+        except Exception as exc:
+            logger.warning("Email index search failed: %s", exc)
+            return {"matches": [], "older_available": False, "indexed_count": 0}
+
+
+email_index_service = EmailIndexService()

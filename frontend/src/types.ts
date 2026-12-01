@@ -18,9 +18,16 @@ export type ChatEmailOption = {
   priority?: "Critical" | "High" | "Medium" | "Low" | null;
 };
 
+export type SuggestedChoice = {
+  label: string;
+  prompt: string;
+};
+
 export type ChatResponse = {
   response: string;
   email_options?: ChatEmailOption[];
+  suggested_choices?: SuggestedChoice[];
+  referenced_email_ids?: string[];
   used_recent_window?: boolean;
   auth_required?: boolean;
   detail?: string;
@@ -32,6 +39,8 @@ export type Message = {
   text: string;
   time: Date;
   emailOptions?: ChatEmailOption[];
+  suggestedChoices?: SuggestedChoice[];
+  referencedEmailIds?: string[];
 };
 
 export type ThemeMode = "system" | "light" | "dark";

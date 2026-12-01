@@ -17,6 +17,10 @@ class Settings(BaseSettings):
 
     # Database & Long-term Vector Memory
     database_url: str | None = None
+    token_encryption_key: str | None = None
+    cron_secret: str | None = None
+    email_sync_interval_seconds: int = Field(default=600, ge=60, le=86400)
+    email_backfill_batch_size: int = Field(default=100, ge=10, le=200)
 
     # LLM Provider & AI Models
     llm_provider: Literal["groq", "gemini"] = "groq"
