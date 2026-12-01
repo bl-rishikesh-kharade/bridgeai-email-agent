@@ -21,6 +21,18 @@ class GmailEmailProvider:
     FILTER_LABEL_IDS = {
         "important_unread": ["UNREAD", "IMPORTANT"],
         "unread": ["UNREAD"],
+        "inbox": ["INBOX"],
+        "sent": ["SENT"],
+        "drafts": ["DRAFT"],
+        "spam": ["SPAM"],
+        "trash": ["TRASH"],
+        "starred": ["STARRED"],
+        "important": ["IMPORTANT"],
+        "promotions": ["CATEGORY_PROMOTIONS"],
+        "social": ["CATEGORY_SOCIAL"],
+        "updates": ["CATEGORY_UPDATES"],
+        "forums": ["CATEGORY_FORUMS"],
+        "all": [],
     }
     RECENT_QUERY = "newer_than:2d"
 
@@ -132,9 +144,22 @@ class GmailEmailProvider:
                 raise GmailAuthorizationError("Gmail access is denied; check the authorized Workspace account and read-only scope.") from exc
             raise GmailProviderError("Gmail message retrieval failed.") from exc
 
+    @staticmethod
+    def _requires_spam_trash(query: str | None, label_ids: list[str] | None, include_spam_trash: bool) -> bool:
+        if include_spam_trash:
+            return True
+        if label_ids and any(lbl.upper() in {"SPAM", "TRASH"} for lbl in label_ids):
+            return True
+        if query:
+            q_low = query.lower()
+            if any(tok in q_low for tok in ("in:spam", "in:trash", "in:anywhere", "label:spam", "label:trash", "is:spam", "is:trash")):
+                return True
+        return False
+
     def list_emails(
         self, limit: int = 50, *, query: str | None = None,
         label_ids: list[str] | None = None,
+        include_spam_trash: bool = False,
         _retry: bool = True,
     ) -> list[Email]:
         if not 1 <= limit <= 500:
@@ -142,12 +167,15 @@ class GmailEmailProvider:
         try:
             refs = []
             page_token = None
+            need_spam_trash = self._requires_spam_trash(query, label_ids, include_spam_trash)
             while len(refs) < limit:
                 args = {"userId": "me", "maxResults": min(100, limit - len(refs)), "pageToken": page_token}
                 if query:
                     args["q"] = query
                 if label_ids:
                     args["labelIds"] = label_ids
+                if need_spam_trash:
+                    args["includeSpamTrash"] = True
                 result = self._gmail.users().messages().list(**args).execute()
                 refs.extend(result.get("messages", []))
                 page_token = result.get("nextPageToken")
@@ -229,13 +257,15 @@ class GmailEmailProvider:
             if getattr(exc, "resp", None) is not None and getattr(exc.resp, "status", None) in {401, 403}:
                 if _retry and self._oauth_manager:
                     self.refresh_and_reset()
-                    return self.list_emails(limit, query=query, label_ids=label_ids, _retry=False)
+                    return self.list_emails(limit, query=query, label_ids=label_ids, include_spam_trash=include_spam_trash, _retry=False)
                 raise GmailAuthorizationError("Gmail access is denied; check the authorized Workspace account and read-only scope.") from exc
             raise GmailProviderError("Gmail message listing failed.") from exc
 
-    def list_filtered_emails(self, filter_id: str, limit: int = 20) -> list[Email]:
+    def list_filtered_emails(self, filter_id: str, limit: int = 20, *, include_spam_trash: bool = False) -> list[Email]:
         if filter_id in self.FILTER_LABEL_IDS:
-            return self.list_emails(limit, label_ids=self.FILTER_LABEL_IDS[filter_id])
+            labels = self.FILTER_LABEL_IDS[filter_id] or None
+            need_spam_trash = include_spam_trash or filter_id in {"spam", "trash", "all"}
+            return self.list_emails(limit, label_ids=labels, include_spam_trash=need_spam_trash)
         if filter_id == "important_unread_last_48_hours":
             return self.list_emails(
                 limit, query=self.RECENT_QUERY,
@@ -291,16 +321,28 @@ class GmailEmailProvider:
         except Exception:
             return f"https://mail.google.com/mail/#all/{quote(thread_id, safe='')}"
 
-    def search_emails(self, query: str, limit: int = 10, *, sender_only: bool = False) -> list[Email]:
+    def search_emails(
+        self,
+        query: str,
+        limit: int = 10,
+        *,
+        sender_only: bool = False,
+        include_spam_trash: bool = False,
+    ) -> list[Email]:
         clean_query = " ".join(str(query).split()).replace('"', "").replace("\\", "")
         if not clean_query or len(clean_query) > 200:
             raise ValueError("Email search query must contain between 1 and 200 characters.")
         if not 1 <= limit <= 500:
             raise ValueError("Email search limit must be between 1 and 500.")
-        operators = ("after:", "before:", "newer_than:", "older_than:", "from:", "to:", "subject:", "is:", "has:", "label:")
+        operators = (
+            "after:", "before:", "newer_than:", "older_than:",
+            "from:", "to:", "cc:", "bcc:", "subject:",
+            "is:", "has:", "label:", "in:", "category:",
+            "filename:", "list:", "deliveredto:", "rfc822msgid:",
+        )
         has_operator = any(op in clean_query.lower() for op in operators)
         gmail_query = f'from:"{clean_query}"' if sender_only else (clean_query if has_operator else f'"{clean_query}"')
-        return self.list_emails(limit, query=gmail_query)
+        return self.list_emails(limit, query=gmail_query, include_spam_trash=include_spam_trash)
 
     def mark_as_read(self, email_ids: list[str], *, _retry: bool = True) -> int:
         """Remove UNREAD label from the specified emails in Gmail."""

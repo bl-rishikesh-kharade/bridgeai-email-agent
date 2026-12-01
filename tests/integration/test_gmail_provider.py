@@ -256,3 +256,28 @@ def test_mark_as_read_executes_batch_modify():
         "ids": ["msg-1", "msg-2"],
         "removeLabelIds": ["UNREAD"],
     }
+
+
+def test_list_and_search_spam_trash_sets_include_spam_trash():
+    class SpyMessages(Messages):
+        def __init__(self):
+            self.calls = []
+
+        def list(self, **kwargs):
+            self.calls.append(kwargs)
+            return Request({"messages": []})
+
+    messages = SpyMessages()
+    provider = GmailEmailProvider(Service(messages))
+
+    provider.list_filtered_emails("spam", limit=10)
+    assert messages.calls[-1]["labelIds"] == ["SPAM"]
+    assert messages.calls[-1]["includeSpamTrash"] is True
+
+    provider.search_emails("in:trash invoice", limit=5)
+    assert messages.calls[-1]["q"] == "in:trash invoice"
+    assert messages.calls[-1]["includeSpamTrash"] is True
+
+    provider.search_emails("category:promotions", limit=5)
+    assert messages.calls[-1]["q"] == "category:promotions"
+    assert "includeSpamTrash" not in messages.calls[-1]

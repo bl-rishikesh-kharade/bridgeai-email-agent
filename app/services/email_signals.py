@@ -1,16 +1,12 @@
-import json
 import logging
 import re
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Literal
 
 from app.core.logger import log_event
 from app.schemas.email import Email
 
 logger = logging.getLogger("bridgeai")
-
-DEFAULT_SIGNALS_PATH = Path(__file__).resolve().parent.parent.parent / "config" / "signals.json"
 
 PriorityLevel = Literal["Critical", "High", "Medium", "Low"]
 
@@ -32,49 +28,57 @@ class EmailSignalMatch:
 
 
 class EmailSignalEngine:
-    def __init__(self, config_path: Path | str | None = None):
-        self.config_path = Path(config_path) if config_path else DEFAULT_SIGNALS_PATH
-        self._cached_config: dict[str, Any] | None = None
-        self._last_mtime: float = 0
+    def __init__(self, user_name: str = "Rishikesh", custom_config: dict[str, Any] | None = None):
+        self.user_name = user_name
+        self._custom_config = custom_config
 
     def load_config(self) -> dict[str, Any]:
-        """Load signals config from disk, reloading automatically if the file has changed."""
-        if self.config_path.is_file():
-            try:
-                mtime = self.config_path.stat().st_mtime
-                if self._cached_config is None or mtime != self._last_mtime:
-                    with open(self.config_path, "r", encoding="utf-8") as f:
-                        self._cached_config = json.load(f)
-                    self._last_mtime = mtime
-                return self._cached_config
-            except Exception as exc:
-                logger.warning("Failed to load signals config from %s: %s", self.config_path, exc)
+        """Return dynamic baseline heuristic rules (augmented at runtime by PostgreSQL user_email_rules)."""
+        if self._custom_config is not None:
+            return self._custom_config
         return self._default_config()
 
-    @staticmethod
-    def _default_config() -> dict[str, Any]:
+    def _default_config(self) -> dict[str, Any]:
         return {
-            "user_name": "Rishikesh",
-            "user_emails": ["rishikesh.kharade@bridgelabz.com"],
-            "importance_strategy": "hybrid",
-            "signals": {
-                "critical": {
-                    "sender_keywords": ["accounts.google.com", "security", "alert"],
-                    "subject_keywords": ["security alert", "critical", "urgent"],
-                    "body_keywords": ["security alert", "unrecognized device", "password reset"],
-                },
-                "high": {
-                    "subject_keywords": ["fee", "st-ii", "rubrics", "evaluation", "deadline", "circular"],
-                    "body_keywords": ["due date", "last date", "mandatory", "action required"],
-                },
-                "medium": {
-                    "subject_keywords": ["update", "circular", "announcement", "meeting"],
-                    "body_keywords": ["fyi", "reminder"],
-                },
-                "low": {
-                    "subject_keywords": ["newsletter", "digest", "promotional"],
-                    "body_keywords": ["unsubscribe"],
-                },
+            "user_name": self.user_name,
+            "priority_rules": {
+                "critical": [
+                    "security alert",
+                    "unrecognized device",
+                    "password reset",
+                    "unauthorized access",
+                    "critical",
+                    "urgent",
+                ],
+                "high": [
+                    "fee",
+                    "st-ii",
+                    "rubrics",
+                    "evaluation",
+                    "deadline",
+                    "due date",
+                    "interview",
+                    "invoice",
+                    "payment",
+                    "action required",
+                    "mandatory",
+                ],
+                "medium": [
+                    "update",
+                    "meeting",
+                    "sync",
+                    "announcement",
+                    "schedule",
+                    "reminder",
+                    "circular",
+                ],
+                "low": [
+                    "newsletter",
+                    "digest",
+                    "promotional",
+                    "marketing",
+                    "unsubscribe",
+                ],
             },
         }
 
@@ -94,10 +98,10 @@ class EmailSignalEngine:
             or re.search(pattern, sender)
         )
 
-    def evaluate_email(self, email: Email) -> EmailSignalMatch:
-        """Evaluate a single email against the configured text signals and user mentions."""
+    def evaluate_email(self, email: Email, *, user_name_override: str | None = None) -> EmailSignalMatch:
+        """Evaluate a single email against baseline priority heuristics and user mentions."""
         config = self.load_config()
-        user_name = str(config.get("user_name", "")).strip().casefold()
+        user_name = str(user_name_override or config.get("user_name", "")).strip().casefold()
         rules = config.get("priority_rules") or {}
 
         subject = email.subject.casefold()

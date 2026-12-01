@@ -46,7 +46,6 @@ class Settings(BaseSettings):
     max_email_body_chars: int = Field(default=30000, ge=1000, le=100000)
     # Strategy & Signals
     importance_strategy: str = Field(default="signals", pattern="^(signals|gmail)$")
-    signals_config_path: str = "config/signals.json"
 
     # Limits
     max_email_list_limit: int = Field(default=100, ge=1, le=500)

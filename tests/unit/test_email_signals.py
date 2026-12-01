@@ -132,7 +132,7 @@ def test_email_tools_signals_respects_exclude_senders():
         make_email("sec-1", "Security alert", sender="no-reply@accounts.google.com", is_read=False),
         make_email("chitkara-1", "Hostel Fee Notice", sender="no-reply@chitkara.edu.in", is_read=False),
         make_email("chitkara-2", "Exam Schedule", sender="admin@chitkara.edu.in", is_read=False),
-        make_email("bridge-1", "POSH Session", sender="hr@bridgelabz.com", is_read=False),
+        make_email("bridge-1", "Mandatory POSH Session", sender="hr@example.com", is_read=False),
     ])
     tools = EmailAgentTools(provider, analyzer=lambda s, b: None)
     outcome = tools.execute("filter_unread_emails", {
@@ -143,7 +143,7 @@ def test_email_tools_signals_respects_exclude_senders():
     senders = [str(e.sender) for e in outcome.emails]
     assert len(outcome.emails) == 2
     assert "no-reply@accounts.google.com" in senders
-    assert "hr@bridgelabz.com" in senders
+    assert "hr@example.com" in senders
     assert not any("chitkara" in s for s in senders)
 
 
@@ -182,6 +182,25 @@ def test_email_tools_search_unread_only():
     assert len(outcome.emails) == 1
     assert outcome.emails[0].id == "stipend-1"
     assert outcome.emails[0].is_read is False
+
+
+def test_email_tools_accesses_spam_and_sent_folders():
+    """Verify that EmailAgentTools can retrieve Spam via both folder='spam' and query='in:spam'."""
+    provider = FakeEmailProvider([
+        make_email("inbox-1", "Welcome", sender="team@example.com", labels=["INBOX"]),
+        make_email("spam-1", "Free Prize Winner", sender="promo@spam.test", labels=["SPAM"]),
+        make_email("sent-1", "Re: Proposal", sender="me@example.com", labels=["SENT"]),
+    ])
+    tools = EmailAgentTools(provider, analyzer=lambda s, b: None)
+
+    spam_via_folder = tools.execute("list_recent_emails", {"folder": "spam"}, {})
+    assert [e.id for e in spam_via_folder.emails] == ["spam-1"]
+
+    spam_via_search = tools.execute("search_emails", {"query": "in:spam"}, {})
+    assert [e.id for e in spam_via_search.emails] == ["spam-1"]
+
+    sent_via_folder = tools.execute("list_recent_emails", {"folder": "sent"}, {})
+    assert [e.id for e in sent_via_folder.emails] == ["sent-1"]
 
 
 
