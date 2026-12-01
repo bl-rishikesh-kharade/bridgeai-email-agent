@@ -459,23 +459,17 @@ p {
   flex: 1;
   min-height: 0;
   width: 100%;
-  max-width: 920px;
   margin: 0 auto;
-  padding: 16px 20px 18px;
   display: flex;
   flex-direction: column;
 }
 
-.chat-card {
+.chat-stage {
   flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  border-radius: 16px;
-  box-shadow: var(--shadow-card);
-  overflow: hidden;
+  width: 100%;
 }
 
 .chat-body {
@@ -484,7 +478,7 @@ p {
   overflow-y: auto;
   overflow-x: hidden;
   overscroll-behavior: contain;
-  padding: 24px clamp(16px, 4vw, 36px);
+  padding: 24px 20px 16px;
   scrollbar-width: thin;
   scrollbar-color: var(--scrollbar-thumb) transparent;
 }
@@ -502,44 +496,44 @@ p {
   border-radius: 999px;
 }
 
-/* Minimalist Empty State */
+/* Minimalist Centered Empty State (Inspired by modern AI workspaces) */
 .empty-state {
-  min-height: 100%;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 20px 20px 32px;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
   text-align: center;
-  padding: 20px 8px;
+  gap: 20px;
 }
 
-.empty-icon {
-  width: 46px;
-  height: 46px;
-  display: grid;
-  place-items: center;
-  margin-bottom: 16px;
-  color: var(--accent);
-  background: var(--accent-soft);
-  border: 1px solid var(--accent-border);
-  border-radius: 14px;
+.empty-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
 }
 
-.empty-state h1 {
-  margin-bottom: 8px;
+.empty-hero h1 {
+  margin: 0;
   color: var(--ink);
-  font-size: clamp(20px, 2.6vw, 24px);
+  font-size: clamp(24px, 3.6vw, 34px);
   font-weight: 700;
-  letter-spacing: -0.025em;
-  line-height: 1.25;
+  letter-spacing: -0.03em;
+  line-height: 1.18;
 }
 
-.empty-state p {
-  max-width: 420px;
-  margin-bottom: 22px;
+.empty-hero p {
+  max-width: 440px;
+  margin: 0;
   color: var(--muted);
-  font-size: 13.5px;
-  line-height: 1.6;
+  font-size: 14px;
+  line-height: 1.5;
 }
 
 .starter-grid {
@@ -547,14 +541,14 @@ p {
   flex-wrap: wrap;
   justify-content: center;
   gap: 8px;
-  max-width: 540px;
+  max-width: 580px;
 }
 
 .starter-pill {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  padding: 8px 13px;
+  gap: 6px;
+  padding: 7px 13px;
   border: 1px solid var(--line);
   border-radius: 999px;
   background: var(--surface);
@@ -591,10 +585,29 @@ p {
   cursor: wait;
 }
 
+.empty-footer {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px 16px max(12px, env(safe-area-inset-bottom));
+  color: var(--muted-light);
+  font-size: 11px;
+}
+
+.empty-footer svg {
+  color: #10b981;
+  flex: 0 0 auto;
+}
+
 /* ==========================================================================
    Messages
    ========================================================================== */
 .message-list {
+  width: 100%;
+  max-width: 780px;
+  margin: 0 auto;
   display: flex;
   flex-direction: column;
   gap: 18px;
@@ -992,13 +1005,28 @@ p {
 }
 
 /* ==========================================================================
-   Docked Composer
+   Centered & Docked Pill Composer
    ========================================================================== */
-.composer {
+.composer-dock-wrap {
   flex: 0 0 auto;
-  padding: 10px 18px max(12px, env(safe-area-inset-bottom));
-  border-top: 1px solid var(--line-soft);
-  background: var(--surface);
+  width: 100%;
+  background: var(--surface-subtle);
+  padding: 6px 20px max(12px, env(safe-area-inset-bottom));
+}
+
+.composer-dock-wrap .composer {
+  width: 100%;
+  max-width: 780px;
+  margin: 0 auto;
+}
+
+.composer {
+  width: 100%;
+}
+
+.composer-centered {
+  width: 100%;
+  max-width: 640px;
 }
 
 .inline-error {
@@ -1006,9 +1034,10 @@ p {
   padding: 8px 11px;
   color: var(--danger-ink);
   border: 1px solid var(--danger-border);
-  border-radius: 8px;
+  border-radius: 10px;
   background: var(--danger-bg);
   font-size: 12px;
+  text-align: left;
 }
 
 .composer-shortcuts {
@@ -1033,7 +1062,7 @@ p {
   color: var(--ink-secondary);
   border: 1px solid var(--line);
   border-radius: 999px;
-  background: var(--surface-subtle);
+  background: var(--surface);
   font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
@@ -1058,17 +1087,18 @@ p {
 .composer-box {
   display: flex;
   align-items: flex-end;
-  gap: 8px;
-  padding: 8px 8px 8px 14px;
+  gap: 10px;
+  padding: 9px 10px 9px 18px;
   border: 1px solid var(--input-border);
-  border-radius: 13px;
+  border-radius: 24px;
   background: var(--surface);
+  box-shadow: var(--shadow-card);
   transition: border-color 0.16s ease, box-shadow 0.16s ease;
 }
 
 .composer-box:focus-within {
   border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-ring);
+  box-shadow: 0 0 0 3px var(--accent-ring), var(--shadow-card);
 }
 
 .composer textarea {
@@ -1076,7 +1106,7 @@ p {
   min-height: 24px;
   max-height: 144px;
   resize: none;
-  padding: 4px 0;
+  padding: 5px 0;
   color: var(--ink);
   border: 0;
   outline: 0;
@@ -1102,7 +1132,7 @@ p {
   place-items: center;
   color: #ffffff;
   border: 0;
-  border-radius: 10px;
+  border-radius: 999px;
   background: var(--accent);
   cursor: pointer;
   transition: background 0.15s ease, transform 0.15s ease;
@@ -1300,10 +1330,6 @@ p {
 
 /* Tablet & smaller laptops */
 @media (max-width: 900px) {
-  .workspace-shell {
-    padding: 12px 14px 14px;
-  }
-
   .connected-account {
     max-width: 175px;
   }
@@ -1345,19 +1371,21 @@ p {
     width: 32px;
   }
 
-  /* Full-bleed edge-to-edge mobile chat for maximum screen clarity */
-  .workspace-shell {
-    padding: 0;
+  .empty-state {
+    padding: 16px 14px 20px;
+    gap: 16px;
   }
 
-  .chat-card {
-    border: 0;
-    border-radius: 0;
-    box-shadow: none;
+  .empty-hero h1 {
+    font-size: 24px;
+  }
+
+  .empty-hero p {
+    font-size: 13px;
   }
 
   .chat-body {
-    padding: 16px 12px;
+    padding: 16px 12px 12px;
   }
 
   .message-content {
@@ -1387,12 +1415,13 @@ p {
     align-items: center;
   }
 
-  .composer {
-    padding: 9px 12px max(10px, env(safe-area-inset-bottom));
+  .composer-dock-wrap {
+    padding: 6px 12px max(10px, env(safe-area-inset-bottom));
   }
 
   .composer-box {
-    padding: 7px 7px 7px 12px;
+    padding: 7px 8px 7px 14px;
+    border-radius: 22px;
   }
 
   .composer-foot {
@@ -1416,7 +1445,7 @@ p {
 
   .starter-pill {
     font-size: 12px;
-    padding: 7px 11px;
+    padding: 6px 11px;
   }
 
   .message-avatar {
@@ -1435,17 +1464,16 @@ p {
   }
 
   .empty-state {
-    padding: 8px;
+    padding: 8px 14px;
+    gap: 10px;
   }
 
-  .empty-icon {
-    width: 36px;
-    height: 36px;
-    margin-bottom: 8px;
+  .empty-hero h1 {
+    font-size: 20px;
   }
 
-  .empty-state p {
-    margin-bottom: 12px;
+  .empty-hero p {
+    font-size: 12.5px;
   }
 
   .composer-shortcuts {

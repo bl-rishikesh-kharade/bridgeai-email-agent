@@ -482,17 +482,27 @@ function App() {
       />
 
       <main className="workspace-shell">
-        <section className="chat-card" aria-label="Email Agent conversation">
-          <div className="chat-body" ref={chatBodyRef}>
-            {messages.length === 0 ? (
+        <section
+          className={`chat-stage ${messages.length === 0 ? "is-empty" : "has-messages"}`}
+          aria-label="Email Agent conversation"
+        >
+          {messages.length === 0 ? (
+            <>
               <div className="empty-state">
-                <div className="empty-icon">
-                  <Sparkles size={22} />
+                <div className="empty-hero">
+                  <h1>Everything at one place.</h1>
+                  <p>Ask BridgeAI across Inbox, Spam, Sent, and instant summaries.</p>
                 </div>
-                <h1>How can I help with your Gmail?</h1>
-                <p>
-                  Search across Inbox, Spam, Trash, Sent, or ask for quick summaries and action items.
-                </p>
+
+                <ChatComposer
+                  draft={draft}
+                  busy={busy}
+                  error={error}
+                  centered
+                  onDraftChange={setDraft}
+                  onSubmitMessage={(text, filterId) => void submitMessage(text, filterId)}
+                />
+
                 <div className="starter-grid">
                   {STARTER_PROMPTS.map((item) => (
                     <button
@@ -502,102 +512,113 @@ function App() {
                       disabled={busy}
                       onClick={() => void submitMessage(item.prompt, item.filterId)}
                     >
-                      {item.icon === "important" && <Sparkles size={14} />}
-                      {item.icon === "unread" && <Mail size={14} />}
-                      {item.icon === "spam" && <AlertTriangle size={14} />}
-                      {item.icon === "sent" && <Send size={14} />}
+                      {item.icon === "important" && <Sparkles size={13} />}
+                      {item.icon === "unread" && <Mail size={13} />}
+                      {item.icon === "spam" && <AlertTriangle size={13} />}
+                      {item.icon === "sent" && <Send size={13} />}
                       <span>{item.label}</span>
-                      <ArrowUpRight size={13} className="starter-arrow" />
+                      <ArrowUpRight size={12} className="starter-arrow" />
                     </button>
                   ))}
                 </div>
               </div>
-            ) : (
-              <div className="message-list">
-                {messages.map((message) => (
-                  <article className={`message-row ${message.role}`} key={message.id}>
-                    {message.role === "assistant" && (
+
+              <div className="empty-footer">
+                <ShieldCheck size={12} />
+                <span>Real-time Gmail access · Never stored</span>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="chat-body" ref={chatBodyRef}>
+                <div className="message-list">
+                  {messages.map((message) => (
+                    <article className={`message-row ${message.role}`} key={message.id}>
+                      {message.role === "assistant" && (
+                        <div className="message-avatar" aria-hidden="true">
+                          <Sparkles size={14} />
+                        </div>
+                      )}
+                      <div className="message-content">
+                        <div className={`message-bubble ${message.role}`}>
+                          {message.role === "assistant" ? (
+                            <div className="markdown-content">
+                              <Markdown>{message.text}</Markdown>
+                            </div>
+                          ) : (
+                            message.text
+                          )}
+                        </div>
+
+                        {message.emailOptions && message.emailOptions.length > 0 && (
+                          <div className="email-options-container">
+                            <EmailActionToolbar
+                              options={message.emailOptions}
+                              selectedEmailIds={selectedEmailIds}
+                              markedReadIds={markedReadIds}
+                              markingRead={markingRead}
+                              onToggleSelectAll={() => toggleSelectAll(message.emailOptions!)}
+                              onMarkSelectedAsRead={() => {
+                                const idsToMark = message
+                                  .emailOptions!.filter(
+                                    (e) => selectedEmailIds.has(e.id) && !markedReadIds.has(e.id)
+                                  )
+                                  .map((e) => e.id);
+                                void handleMarkSelectedAsRead(idsToMark);
+                              }}
+                            />
+
+                            <div className="email-options">
+                              {message.emailOptions.map((email) => (
+                                <EmailCard
+                                  key={email.id}
+                                  email={email}
+                                  isSelected={selectedEmailIds.has(email.id)}
+                                  isMarkedRead={markedReadIds.has(email.id)}
+                                  onToggleSelect={toggleSelectEmail}
+                                />
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        <time className="message-time" dateTime={message.time.toISOString()}>
+                          {message.time.toLocaleTimeString([], {
+                            hour: "numeric",
+                            minute: "2-digit",
+                          })}
+                        </time>
+                      </div>
+                    </article>
+                  ))}
+
+                  {busy && (
+                    <div className="message-row assistant" aria-live="polite">
                       <div className="message-avatar" aria-hidden="true">
                         <Sparkles size={14} />
                       </div>
-                    )}
-                    <div className="message-content">
-                      <div className={`message-bubble ${message.role}`}>
-                        {message.role === "assistant" ? (
-                          <div className="markdown-content">
-                            <Markdown>{message.text}</Markdown>
-                          </div>
-                        ) : (
-                          message.text
-                        )}
-                      </div>
-
-                      {message.emailOptions && message.emailOptions.length > 0 && (
-                        <div className="email-options-container">
-                          <EmailActionToolbar
-                            options={message.emailOptions}
-                            selectedEmailIds={selectedEmailIds}
-                            markedReadIds={markedReadIds}
-                            markingRead={markingRead}
-                            onToggleSelectAll={() => toggleSelectAll(message.emailOptions!)}
-                            onMarkSelectedAsRead={() => {
-                              const idsToMark = message
-                                .emailOptions!.filter(
-                                  (e) => selectedEmailIds.has(e.id) && !markedReadIds.has(e.id)
-                                )
-                                .map((e) => e.id);
-                              void handleMarkSelectedAsRead(idsToMark);
-                            }}
-                          />
-
-                          <div className="email-options">
-                            {message.emailOptions.map((email) => (
-                              <EmailCard
-                                key={email.id}
-                                email={email}
-                                isSelected={selectedEmailIds.has(email.id)}
-                                isMarkedRead={markedReadIds.has(email.id)}
-                                onToggleSelect={toggleSelectEmail}
-                              />
-                            ))}
-                          </div>
+                      <div className="message-content">
+                        <div className="message-bubble assistant loading-bubble">
+                          <LoaderCircle size={15} className="spin" />
+                          <span>{loadingText}</span>
                         </div>
-                      )}
-
-                      <time className="message-time" dateTime={message.time.toISOString()}>
-                        {message.time.toLocaleTimeString([], {
-                          hour: "numeric",
-                          minute: "2-digit",
-                        })}
-                      </time>
-                    </div>
-                  </article>
-                ))}
-
-                {busy && (
-                  <div className="message-row assistant" aria-live="polite">
-                    <div className="message-avatar" aria-hidden="true">
-                      <Sparkles size={14} />
-                    </div>
-                    <div className="message-content">
-                      <div className="message-bubble assistant loading-bubble">
-                        <LoaderCircle size={15} className="spin" />
-                        <span>{loadingText}</span>
                       </div>
                     </div>
-                  </div>
-                )}
+                  )}
+                </div>
               </div>
-            )}
-          </div>
 
-          <ChatComposer
-            draft={draft}
-            busy={busy}
-            error={error}
-            onDraftChange={setDraft}
-            onSubmitMessage={(text, filterId) => void submitMessage(text, filterId)}
-          />
+              <div className="composer-dock-wrap">
+                <ChatComposer
+                  draft={draft}
+                  busy={busy}
+                  error={error}
+                  onDraftChange={setDraft}
+                  onSubmitMessage={(text, filterId) => void submitMessage(text, filterId)}
+                />
+              </div>
+            </>
+          )}
         </section>
       </main>
     </div>

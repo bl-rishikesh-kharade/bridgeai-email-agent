@@ -6,6 +6,7 @@ interface ChatComposerProps {
   draft: string;
   busy: boolean;
   error: string;
+  centered?: boolean;
   onDraftChange: (value: string) => void;
   onSubmitMessage: (text: string, filterId?: "important_unread") => void;
 }
@@ -16,6 +17,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   draft,
   busy,
   error,
+  centered = false,
   onDraftChange,
   onSubmitMessage,
 }) => {
@@ -50,25 +52,30 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   }
 
   return (
-    <form className="composer" onSubmit={handleSubmit}>
+    <form
+      className={`composer ${centered ? "composer-centered" : "composer-docked"}`}
+      onSubmit={handleSubmit}
+    >
       {error && (
         <div className="inline-error" role="status">
           {error}
         </div>
       )}
 
-      <div className="composer-shortcuts">
-        <button
-          className="shortcut-chip important-chip"
-          type="button"
-          disabled={busy}
-          onClick={() => onSubmitMessage(IMPORTANT_PROMPT, "important_unread")}
-          title="Filter and summarize unread important emails"
-        >
-          <Mail size={13} />
-          <span>Unread important</span>
-        </button>
-      </div>
+      {!centered && (
+        <div className="composer-shortcuts">
+          <button
+            className="shortcut-chip important-chip"
+            type="button"
+            disabled={busy}
+            onClick={() => onSubmitMessage(IMPORTANT_PROMPT, "important_unread")}
+            title="Filter and summarize unread important emails"
+          >
+            <Mail size={13} />
+            <span>Unread important</span>
+          </button>
+        </div>
+      )}
 
       <div className="composer-box">
         <textarea
@@ -76,7 +83,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
           value={draft}
           onChange={(e) => onDraftChange(e.target.value)}
           onKeyDown={handleKeyDown}
-          placeholder="Ask anything about your Gmail…"
+          placeholder="Ask anything about your emails…"
           rows={1}
           maxLength={4000}
           disabled={busy}
@@ -93,16 +100,18 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
         </button>
       </div>
 
-      <div className="composer-foot">
-        <span className="privacy-inline">
-          <ShieldCheck size={12} />
-          <span>Real-time Gmail access · Never stored</span>
-        </span>
-        <span className="composer-meta">
-          <span className="keyboard-hint">Enter to send · </span>
-          {draft.length > 0 && <span>{draft.length}/4000</span>}
-        </span>
-      </div>
+      {!centered && (
+        <div className="composer-foot">
+          <span className="privacy-inline">
+            <ShieldCheck size={12} />
+            <span>Real-time Gmail access · Never stored</span>
+          </span>
+          <span className="composer-meta">
+            <span className="keyboard-hint">Enter to send · </span>
+            {draft.length > 0 && <span>{draft.length}/4000</span>}
+          </span>
+        </div>
+      )}
     </form>
   );
 };
