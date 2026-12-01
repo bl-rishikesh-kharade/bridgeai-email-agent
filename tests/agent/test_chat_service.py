@@ -58,36 +58,31 @@ def test_chat_service_quota_error_message():
     assert "rate limit or daily free-tier request quota" in result["response"]
 
 
-def test_chat_service_instant_fast_path_greeting():
+def test_chat_service_greetings_are_generated_by_model_with_history():
     provider = FakeEmailProvider()
+    seen_history_lengths = []
 
-    # If fast path works, model_turn will never even be called!
-    def failing_model_turn(*args, **kwargs):
-        raise AssertionError("model_turn should NOT be called for simple greetings")
+    def mock_model_turn(messages, tool_declarations, instruction, *, tools_enabled=True):
+        seen_history_lengths.append(len(messages))
+        if len(messages) == 1:
+            return AgentTurn(text="Hey there! I'm BridgeAI. What should we look for in your inbox?", tool_calls=[], model_content=None)
+        return AgentTurn(text="I can find unread important mails, summarize threads, and check any folder.", tool_calls=[], model_content=None)
 
-    service = build_chat_service(provider, model_turn=failing_model_turn)
-    result = service.handle_request({"message": "Hey hi", "history": []})
+    service = build_chat_service(provider, model_turn=mock_model_turn)
 
-    assert "BridgeAI, your private AI email assistant" in result["response"]
-    assert result["email_results"] == []
+    r1 = service.handle_request({"message": "Hey", "history": [], "skip_memory": True})
+    assert r1["response"] == "Hey there! I'm BridgeAI. What should we look for in your inbox?"
+    assert r1["email_results"] == []
 
-
-def test_chat_service_follow_up_greeting_skips_repeat_intro():
-    provider = FakeEmailProvider()
-
-    def failing_model_turn(*args, **kwargs):
-        raise AssertionError("model_turn should NOT be called for simple follow-up greetings")
-
-    service = build_chat_service(provider, model_turn=failing_model_turn)
-    result = service.handle_request({
-        "message": "Hey",
+    r2 = service.handle_request({
+        "message": "so what you can do",
         "history": [
             {"role": "user", "text": "Hey"},
-            {"role": "assistant", "text": "Hey! I'm BridgeAI, your private AI email assistant."},
+            {"role": "assistant", "text": r1["response"]},
         ],
+        "skip_memory": True,
     })
-
-    assert "BridgeAI, your private AI email assistant" not in result["response"]
-    assert result["email_results"] == []
+    assert "unread important" in r2["response"]
+    assert seen_history_lengths == [1, 3]
 
 
