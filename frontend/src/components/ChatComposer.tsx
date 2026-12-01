@@ -1,4 +1,4 @@
-import React, { useRef, useEffect } from "react";
+import React, { useEffect, useRef } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 import { ArrowUp, Mail, ShieldCheck } from "lucide-react";
 
@@ -21,11 +21,20 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
 }) => {
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
+  // Only autofocus on pointer-fine desktop devices so mobile virtual keyboards don't pop up unexpectedly
   useEffect(() => {
-    if (!busy && inputRef.current) {
+    if (!busy && inputRef.current && window.matchMedia?.("(pointer: fine)").matches) {
       inputRef.current.focus();
     }
   }, [busy]);
+
+  // Smoothly auto-resize textarea height with content
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 144)}px`;
+  }, [draft]);
 
   function handleSubmit(event?: FormEvent) {
     if (event) event.preventDefault();
@@ -42,6 +51,12 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
 
   return (
     <form className="composer" onSubmit={handleSubmit}>
+      {error && (
+        <div className="inline-error" role="status">
+          {error}
+        </div>
+      )}
+
       <div className="composer-shortcuts">
         <button
           className="shortcut-chip important-chip"
@@ -50,16 +65,10 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
           onClick={() => onSubmitMessage(IMPORTANT_PROMPT, "important_unread")}
           title="Filter and summarize unread important emails"
         >
-          <Mail size={14} />
+          <Mail size={13} />
           <span>Unread important</span>
         </button>
       </div>
-
-      {error && (
-        <div className="inline-error" role="status">
-          {error}
-        </div>
-      )}
 
       <div className="composer-box">
         <textarea
@@ -67,7 +76,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
           value={draft}
           onChange={(e) => onDraftChange(e.target.value)}
           onKeyDown={handleKeyDown}
-          placeholder="Message your Email Agent…"
+          placeholder="Ask anything about your Gmail…"
           rows={1}
           maxLength={4000}
           disabled={busy}
@@ -78,19 +87,21 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
           type="submit"
           disabled={busy || !draft.trim()}
           title="Send message"
+          aria-label="Send message"
         >
-          <ArrowUp size={16} />
+          <ArrowUp size={17} />
         </button>
       </div>
 
       <div className="composer-foot">
-        <span>Enter to send · Shift + Enter for a new line</span>
-        <span>{draft.length}/4000</span>
-      </div>
-
-      <div className="privacy-note" style={{ marginTop: "10px" }}>
-        <ShieldCheck size={14} />
-        <span>Connected securely to Gmail. Your emails are processed in real time and never stored.</span>
+        <span className="privacy-inline">
+          <ShieldCheck size={12} />
+          <span>Real-time Gmail access · Never stored</span>
+        </span>
+        <span className="composer-meta">
+          <span className="keyboard-hint">Enter to send · </span>
+          {draft.length > 0 && <span>{draft.length}/4000</span>}
+        </span>
       </div>
     </form>
   );

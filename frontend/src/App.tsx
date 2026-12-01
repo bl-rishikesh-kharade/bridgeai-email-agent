@@ -1,5 +1,14 @@
-import { useEffect, useState } from "react";
-import { LoaderCircle, Mail, RefreshCw, ShieldCheck, Sparkles } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  ArrowUpRight,
+  LoaderCircle,
+  Mail,
+  RefreshCw,
+  Send,
+  ShieldCheck,
+  Sparkles,
+} from "lucide-react";
 import Markdown from "react-markdown";
 
 import type { AuthStatus, ChatEmailOption, ChatResponse, Message } from "./types";
@@ -9,6 +18,13 @@ import { EmailActionToolbar } from "./components/EmailActionToolbar";
 import { ChatComposer } from "./components/ChatComposer";
 
 const SESSION_STORAGE_KEY = "bridgeai_active_chat";
+
+function createId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `msg-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 function loadSessionMessages(): Message[] {
   try {
@@ -27,6 +43,35 @@ function loadSessionMessages(): Message[] {
   return [];
 }
 
+const STARTER_PROMPTS: Array<{
+  label: string;
+  prompt: string;
+  filterId?: "important_unread";
+  icon: "important" | "unread" | "spam" | "sent";
+}> = [
+  {
+    label: "Unread important",
+    prompt: "Show my unread important emails",
+    filterId: "important_unread",
+    icon: "important",
+  },
+  {
+    label: "Unread emails",
+    prompt: "Show my unread emails",
+    icon: "unread",
+  },
+  {
+    label: "Check spam",
+    prompt: "Show me emails in spam",
+    icon: "spam",
+  },
+  {
+    label: "Sent recently",
+    prompt: "What emails did I send recently?",
+    icon: "sent",
+  },
+];
+
 function App() {
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
@@ -42,6 +87,8 @@ function App() {
   const [selectedEmailIds, setSelectedEmailIds] = useState<Set<string>>(new Set());
   const [markedReadIds, setMarkedReadIds] = useState<Set<string>>(new Set());
   const [markingRead, setMarkingRead] = useState(false);
+
+  const chatBodyRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     void checkAuth();
@@ -60,9 +107,12 @@ function App() {
     }
   }, [messages]);
 
+  // Smoothly scroll internal chat container when messages update
   useEffect(() => {
+    const el = chatBodyRef.current;
+    if (!el) return;
     if (messages.length > 0 || busy) {
-      window.scrollTo({ top: document.documentElement.scrollHeight, behavior: "smooth" });
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
     }
   }, [messages, busy]);
 
@@ -124,6 +174,8 @@ function App() {
       setMessages([]);
       setDraft("");
       setAuthError("");
+      setSelectedEmailIds(new Set());
+      setMarkedReadIds(new Set());
       setAuth(data);
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "The Google account could not be disconnected.");
@@ -192,24 +244,23 @@ function App() {
     if (!clean || busy) return;
     setError("");
 
-    // Dynamic contextual loading label
     if (filterId === "important_unread") {
       setLoadingText("Fetching unread important emails…");
-    } else if (/\b(mail|email|inbox|unread|summar|search|find|sender|from|sent|recent)\b/i.test(clean)) {
-      setLoadingText("Searching your mailbox and reviewing emails…");
+    } else if (/\b(mail|email|inbox|unread|spam|trash|sent|draft|summar|search|find|sender|from|recent)\b/i.test(clean)) {
+      setLoadingText("Checking your Gmail…");
     } else {
       setLoadingText("Thinking…");
     }
 
-    // Keep in-flight chat payload minimal (last 4 messages); cross-session memory is handled by pgvector
     const historyPayload = messages.slice(-4).map((m) => ({
       role: m.role,
       text: m.text,
     }));
+
     setMessages((current) => [
       ...current,
       {
-        id: crypto.randomUUID(),
+        id: createId(),
         role: "user",
         text: clean,
         time: new Date(),
@@ -233,7 +284,6 @@ function App() {
       if (!response.ok) throw new Error(data.detail || `The request failed (${response.status}).`);
 
       if (data.auth_required) {
-        // Attempt silent background refresh before prompting user
         try {
           const refreshRes = await fetch("/auth/status", { cache: "no-store" });
           const refreshData = (await refreshRes.json().catch(() => ({}))) as AuthStatus;
@@ -252,7 +302,7 @@ function App() {
       setMessages((current) => [
         ...current,
         {
-          id: crypto.randomUUID(),
+          id: createId(),
           role: "assistant",
           text: data.response || "I couldn't complete that request.",
           time: new Date(),
@@ -263,7 +313,7 @@ function App() {
       clearTimeout(timeoutId);
       const isTimeout = caught instanceof Error && caught.name === "AbortError";
       const message = isTimeout
-        ? "The request took longer than expected. The AI service may be experiencing high demand."
+        ? "The request took longer than expected. Please try again."
         : caught instanceof Error
         ? caught.message
         : "The request could not be completed.";
@@ -271,14 +321,14 @@ function App() {
       setMessages((current) => [
         ...current,
         {
-          id: crypto.randomUUID(),
+          id: createId(),
           role: "assistant",
           text: isTimeout
-            ? (filterId === "important_unread"
-                ? "The request took longer than expected while fetching from Gmail. Please click **Unread important** again to retry."
-                : "The request took longer than expected while waiting for the AI response. The AI model is experiencing high demand on Google's network — please try your request again.")
+            ? filterId === "important_unread"
+              ? "The request timed out while fetching from Gmail. Please tap **Unread important** to retry."
+              : "The request timed out waiting for the AI response. Please try again."
             : message.includes("504")
-            ? "The AI server timed out while processing your request. Please try again in a moment."
+            ? "The server timed out while processing your request. Please try again."
             : "I couldn't complete that request right now. Please try again.",
           time: new Date(),
         },
@@ -289,26 +339,26 @@ function App() {
     }
   }
 
-  // Loading spinner during initial auth check
+  // Initial auth loading state
   if (checkingAuth) {
     return (
-      <div className="auth-screen" style={{ display: "grid", placeItems: "center" }}>
-        <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: "12px", color: "#64748b" }}>
-          <LoaderCircle size={28} className="spin" style={{ color: "#3b82f6" }} />
-          <span style={{ fontSize: "13px", fontWeight: 500 }}>Connecting to your workspace…</span>
+      <div className="auth-screen auth-loading">
+        <div className="auth-loading-inner">
+          <LoaderCircle size={26} className="spin" />
+          <span>Connecting…</span>
         </div>
       </div>
     );
   }
 
-  // Scenario 1: Not connected or session revoked -> Render login screen
+  // Disconnected / Login screen
   if (!auth?.connected) {
     return (
       <div className="auth-screen">
         <header className="topbar auth-topbar">
           <a className="brand" href="/" aria-label="BridgeAI Email Agent home">
             <span className="brand-mark">
-              <Mail size={19} />
+              <Mail size={18} />
             </span>
             <span className="brand-text">
               <strong>BridgeAI</strong>
@@ -319,15 +369,11 @@ function App() {
         <main className="auth-main">
           <section className="auth-card">
             <div className="auth-icon">
-              <Mail size={24} />
+              <Mail size={22} />
             </div>
-            <div className="eyebrow">
-              <span className="eyebrow-dot" /> YOUR EMAIL WORKSPACE
-            </div>
-            <h1>Connect your Google account</h1>
+            <h1>Connect your Gmail</h1>
             <p>
-              BridgeAI uses secure Gmail access to find, summarize, and prioritize your emails.
-              Your Google account remains fully in control.
+              Search every folder, summarize important threads, and ask anything about your inbox in seconds.
             </p>
             {authError && (
               <div className="inline-error" role="status">
@@ -340,8 +386,8 @@ function App() {
               onClick={() => void connectGoogle()}
               disabled={connecting}
             >
-              {connecting ? <LoaderCircle size={17} className="spin" /> : <Mail size={17} />}
-              {connecting ? "Waiting for Google authorization…" : "Connect Google"}
+              {connecting ? <LoaderCircle size={16} className="spin" /> : <Mail size={16} />}
+              <span>{connecting ? "Connecting…" : "Connect Google"}</span>
             </button>
             <button
               className="auth-refresh"
@@ -349,10 +395,12 @@ function App() {
               onClick={() => void checkAuth()}
               disabled={connecting}
             >
-              <RefreshCw size={14} /> Check connection again
+              <RefreshCw size={13} />
+              <span>Check connection again</span>
             </button>
             <p className="auth-privacy">
-              <ShieldCheck size={14} /> Authorization is encrypted and credentials stay private.
+              <ShieldCheck size={14} />
+              <span>Encrypted OAuth · Emails are processed in real time and never stored.</span>
             </p>
           </section>
         </main>
@@ -360,65 +408,56 @@ function App() {
     );
   }
 
-  // Scenario 2 & 3: Connected -> Direct chat workspace with silent background refresh
+  // Connected Chat Workspace (Minimalist Full-Viewport Flex Layout)
   return (
     <div className="app-shell">
       <Navbar
         email={auth.email}
         busy={busy}
         switchingAccount={switchingAccount}
+        hasMessages={messages.length > 0}
         onSwitchAccount={() => void switchGoogleAccount()}
         onResetChat={handleResetChat}
       />
 
-      <main className="workspace local-chat-workspace">
-        <section className="welcome-row">
-          <div>
-            <div className="eyebrow">
-              <span className="eyebrow-dot" /> YOUR EMAIL WORKSPACE
-            </div>
-            <h1>What would you like to work on?</h1>
-            <p>Ask BridgeAI about your mailbox, or start with unread important emails.</p>
-          </div>
-          <div className="today-card">
-            {new Intl.DateTimeFormat(undefined, {
-              weekday: "short",
-              month: "short",
-              day: "numeric",
-            }).format(new Date())}
-          </div>
-        </section>
-
+      <main className="workspace-shell">
         <section className="chat-card" aria-label="Email Agent conversation">
-          <div className="chat-card-head">
-            <div className="agent-avatar">
-              <Sparkles size={18} />
-            </div>
-            <div className="chat-title">
-              <h2>Email Agent</h2>
-              <span>Connected to Gmail</span>
-            </div>
-          </div>
-
-          <div className="chat-body">
+          <div className="chat-body" ref={chatBodyRef}>
             {messages.length === 0 ? (
               <div className="empty-state">
                 <div className="empty-icon">
-                  <Sparkles size={24} />
+                  <Sparkles size={22} />
                 </div>
-                <h3>Your email assistant is ready</h3>
+                <h1>How can I help with your Gmail?</h1>
                 <p>
-                  Ask BridgeAI anything about your inbox, or click{" "}
-                  <strong>Unread important</strong> below to review emails that need your attention.
+                  Search across Inbox, Spam, Trash, Sent, or ask for quick summaries and action items.
                 </p>
+                <div className="starter-grid">
+                  {STARTER_PROMPTS.map((item) => (
+                    <button
+                      key={item.label}
+                      type="button"
+                      className="starter-pill"
+                      disabled={busy}
+                      onClick={() => void submitMessage(item.prompt, item.filterId)}
+                    >
+                      {item.icon === "important" && <Sparkles size={14} />}
+                      {item.icon === "unread" && <Mail size={14} />}
+                      {item.icon === "spam" && <AlertTriangle size={14} />}
+                      {item.icon === "sent" && <Send size={14} />}
+                      <span>{item.label}</span>
+                      <ArrowUpRight size={13} className="starter-arrow" />
+                    </button>
+                  ))}
+                </div>
               </div>
             ) : (
               <div className="message-list">
                 {messages.map((message) => (
                   <article className={`message-row ${message.role}`} key={message.id}>
                     {message.role === "assistant" && (
-                      <div className="message-avatar">
-                        <Sparkles size={15} />
+                      <div className="message-avatar" aria-hidden="true">
+                        <Sparkles size={14} />
                       </div>
                     )}
                     <div className="message-content">
@@ -475,13 +514,14 @@ function App() {
                 ))}
 
                 {busy && (
-                  <div className="message-row assistant">
-                    <div className="message-avatar">
-                      <Sparkles size={15} />
+                  <div className="message-row assistant" aria-live="polite">
+                    <div className="message-avatar" aria-hidden="true">
+                      <Sparkles size={14} />
                     </div>
                     <div className="message-content">
-                      <div className="message-bubble loading-bubble">
-                        <LoaderCircle size={16} className="spin" /> {loadingText}
+                      <div className="message-bubble assistant loading-bubble">
+                        <LoaderCircle size={15} className="spin" />
+                        <span>{loadingText}</span>
                       </div>
                     </div>
                   </div>
