@@ -85,3 +85,14 @@ def create_app():
 
 
 app = create_app()
+
+
+def run():
+    import uvicorn
+    is_dev = settings.environment != "production"
+    uvicorn.run("app.main:app", host="127.0.0.1", port=settings.app_port, reload=is_dev)
+
+
+if __name__ == "__main__":
+    run()
+

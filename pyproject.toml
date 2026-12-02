@@ -28,7 +28,7 @@ dev = ["pytest", "httpx2"]
 pythonpath = ["."]
 
 [project.scripts]
-bridgeai = "app.cli:main"
+bridgeai = "app.main:run"
 
 [tool.setuptools]
 packages = [

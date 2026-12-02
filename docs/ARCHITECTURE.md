@@ -4,7 +4,7 @@
 
 ```text
 python run.py
-  → app/cli.py starts Uvicorn on 127.0.0.1
+  → app/main.py starts Uvicorn on 127.0.0.1
   → app/main.py creates the Gmail and OAuth services
   → FastAPI registers auth, chat, and health routes
   → FastAPI serves the built React interface
@@ -47,7 +47,7 @@ Chat history is not persisted. The current page holds messages in browser memory
 
 | File or folder | Responsibility |
 |---|---|
-| `run.py`, `app/cli.py` | Start the local server. |
+| `run.py` | Start the local server (`app.main:run`). |
 | `app/main.py` | Create services and register routes. |
 | `app/api/routes/auth.py` | Report connection status and run Google authorization. |
 | `app/api/routes/agent.py` | Accept chat requests and format the response. |
