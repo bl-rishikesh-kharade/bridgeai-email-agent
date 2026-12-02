@@ -311,10 +311,22 @@ function App() {
       setLoadingText("Thinking…");
     }
 
-    const historyPayload = messages.slice(-6).map((m) => ({
-      role: m.role,
-      text: m.text,
-    }));
+    const historyPayload = messages.slice(-6).map((m) => {
+      if (m.role === "assistant" && m.emailOptions && m.emailOptions.length > 0) {
+        const cardList = m.emailOptions
+          .slice(0, 10)
+          .map((e, i) => `${i + 1}. "${e.subject}" from ${e.sender} [id:${e.id}]`)
+          .join("; ");
+        return {
+          role: m.role,
+          text: `${m.text}\n[Displayed email cards: ${cardList}]`.slice(0, 3900),
+        };
+      }
+      return {
+        role: m.role,
+        text: m.text.slice(0, 3900),
+      };
+    });
 
     const latestWithIds = [...messages]
       .reverse()
@@ -478,7 +490,7 @@ function App() {
             </button>
             <p className="auth-privacy">
               <ShieldCheck size={14} />
-              <span>Encrypted OAuth · Emails are processed in real time and never stored.</span>
+              <span>Encrypted OAuth · Lightweight summary index only · Raw emails stay in Gmail.</span>
             </p>
           </section>
         </main>

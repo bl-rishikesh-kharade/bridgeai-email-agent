@@ -140,3 +140,60 @@ def test_sync_cron_requires_authorization_when_secret_set(monkeypatch):
 
     unauth = client.post("/api/sync/cron")
     assert unauth.status_code == 401
+
+
+def test_knowledge_tool_conversational_importance_and_email_ids_summary():
+    emails = [
+        Email(
+            id="imp-1",
+            provider_message_id="imp-1",
+            sender="billing@vendor.com",
+            receiver="user@company.com",
+            subject="Urgent: Invoice deadline Friday",
+            body="Please approve invoice #402 before Friday 5 PM to avoid delay.",
+            is_read=False,
+        ),
+        Email(
+            id="low-1",
+            provider_message_id="low-1",
+            sender="news@digest.com",
+            receiver="user@company.com",
+            subject="Weekly newsletter",
+            body="Unsubscribe anytime from our marketing newsletter.",
+            is_read=False,
+        ),
+    ]
+    provider = FakeEmailProvider(emails)
+    tools = EmailAgentTools(provider, analyzer=lambda s, b: None)
+    tools.index_service = None  # Avoid live DB in unit test
+
+    # 1. Conversational importance check returns only high/critical summaries, no cards
+    imp_out = tools.execute(
+        "query_mailbox_knowledge",
+        {"only_important": True, "unread_only": True},
+        {"email_provider": provider},
+    )
+    assert imp_out.emails == []
+    assert imp_out.data["matched_ids"] == ["imp-1"]
+    assert imp_out.data["matches"][0]["priority"] in ("High", "Critical")
+
+    # 2. Batch email_ids lookup summarizes referenced cards without re-rendering cards
+    sum_out = tools.execute(
+        "query_mailbox_knowledge",
+        {"email_ids": ["imp-1", "low-1"]},
+        {"email_provider": provider},
+    )
+    assert sum_out.emails == []
+    assert set(sum_out.data["matched_ids"]) == {"imp-1", "low-1"}
+    assert any("approve invoice" in m["compact_summary"].lower() for m in sum_out.data["matches"])
+
+    # 3. _filter_unread exposes email briefs to the LLM in outcome.data["emails"]
+    card_out = tools.execute(
+        "filter_unread_emails",
+        {"filter_id": "important_unread"},
+        {"email_provider": provider},
+    )
+    assert len(card_out.emails) == 1
+    assert len(card_out.data["emails"]) == 1
+    assert card_out.data["emails"][0]["id"] == "imp-1"
+

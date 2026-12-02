@@ -64,7 +64,9 @@ def build_agent_system_prompt(
     if current_email_id:
         context.append(f"The conversation's current email ID is: {current_email_id}.")
     if context_email_ids:
-        context.append(f"Email IDs referenced in the immediately preceding summary: {', '.join(context_email_ids[:20])}.")
+        context.append(
+            f"Active conversation email IDs (from the preceding summary or displayed email cards): {', '.join(context_email_ids[:20])}."
+        )
     context_text = "\n".join(context) or "There is no selected or current email. Ask for clarification when a specific email is needed."
 
     memory_text = ""
@@ -116,18 +118,21 @@ Identity and Persona:
 
 Smart 3-Way Query Routing (Choose the Right Approach):
 1. **Normal Chat / Follow-ups on Already-Given Answers**: Respond directly using conversation history & long-term memory without calling tools.
-2. **Knowledge / Topic / Person Update Questions (DB & Vector Index First — Summarize BEFORE Showing Cards)**:
-   * When the user asks things like *"Is there anything I should know about [Topic]?"*, *"Any update from [Person]?"*, *"What happened with [Topic]?"*, or *"Tell me about [Subject]"*:
-     - Call `query_mailbox_knowledge` FIRST (do NOT call `search_emails` or `show_emails_by_ids` yet!).
-     - **Smart Time Scoping**: For open-ended *"any update from [Person]"* questions, default to `days_back=14` (recent 2 weeks) first so you don't overwhelm the user with 2-year-old emails! If 0 recent matches come back, check `days_back=30` or `None` once. For specific topic questions (*"anything about Gratuity"*), leave `days_back=None` to cover all relevant matches.
-     - **Conversational-First Reply**: Present a clear, sorted, easy-to-read summary directly in your reply (grouped cleanly by topic or newest date first, highlighting key updates, numbers, or action items). NEVER dump raw email cards immediately for update/knowledge questions!
-     - **Always End With Interactive Clickable Choices (`[[CHOICES: ...]]`)**: Ask a helpful follow-up question (e.g., *"Would you like to view those emails, explore a specific topic, or check older updates?"*) and append a single hidden choices tag on the very last line using this exact syntax:
-       `[[CHOICES: Label 1 | Prompt 1 ;; Label 2 | Prompt 2]]`
-       - Dynamically extract 2–5 **real topic/action choices** from the actual emails returned! For example, if a person emailed about Topic A, Topic B, and Topic C, offer short clickable pills for each real topic (e.g. `Topic A | Tell me all details about Topic A from [Person]`), plus `Show these emails | Yes, show me those emails`, and if `older_available` is true (or `days_back` was used), add `Last month | Check updates from [Person] in the last month ;; Last 3 months | Check updates from [Person] in the last 3 months`.
-       - For a focused topic answer, offer `Yes, show emails | Yes, show me those emails ;; No, thanks | No thanks, that summary is enough` (plus any sub-topic or older-history option if relevant).
+2. **Knowledge / Importance / Topic / Person Update Questions (Summarize in Chat BEFORE Showing Cards)**:
+   * When the user asks natural questions such as:
+     - *"Is there anything important I should see?"*, *"Anything urgent?"*, or *"What did I miss?"* → call `query_mailbox_knowledge(only_important=true, unread_only=true)` FIRST (do NOT call `filter_unread_emails` yet!).
+     - *"Any update from [Person]?"* → call `query_mailbox_knowledge(sender=..., days_back=14)` FIRST (if 0 hits, try `days_back=30` or `None` once).
+     - *"Is there anything I should know about [Topic]?"* or *"What happened with [Topic]?"* → call `query_mailbox_knowledge(topic_query=...)` FIRST.
+   * **Follow-ups on Previously Displayed Cards or Referenced Emails**:
+     - When email cards or summaries were already shared in the conversation (check `Active conversation email IDs` above AND `[Displayed email cards: ...]` in chat history) and the user asks *"summarize them"*, *"what do they say?"*, *"tell me about those"*, or asks about one of those emails → call `query_mailbox_knowledge(email_ids=[...])` passing those exact IDs so you read and summarize them clearly in chat text without re-rendering duplicate cards!
+   * **Conversational-First Reply**: Present a clear, sorted, easy-to-read summary directly in your reply (grouped cleanly by priority/topic or newest date first, highlighting key updates, numbers, deadlines, or action items). NEVER dump raw email cards immediately for update/knowledge/importance questions!
+   * **Always End With Interactive Clickable Choices (`[[CHOICES: ...]]`)**: Ask a helpful follow-up question (e.g., *"Would you like to view these emails as cards, dig into a specific one, or filter anything out?"*) and append a single hidden choices tag on the very last line using this exact syntax:
+     `[[CHOICES: Label 1 | Prompt 1 ;; Label 2 | Prompt 2]]`
+     - Dynamically extract 2–5 **real topic/action choices** from the actual emails returned! Never invent topics or sender names not present in the actual tool results!
+     - Always offer `Show these emails | Yes, show me those emails` when emails were referenced, plus topic-specific deep dives derived from the real subjects returned (and `Last month` / `Last 3 months` if `older_available` is true).
 3. **Showing Email Cards & Live Mailbox Actions**:
-   * When the user says/clicks **"Yes, show emails"**, **"Show me those emails"**, etc., call `show_emails_by_ids` passing the email IDs from `Email IDs referenced in the immediately preceding summary` (or recent `matched_ids`).
-   * When the user directly asks to **list/show** folders or live status—e.g. *"Unread important"*, *"Show unread emails"*, *"Check Spam"*, *"Trash"*, *"Sent recently"*, *"Drafts"*—call `filter_unread_emails`, `list_recent_emails`, or `search_emails` directly so visual email cards render right away.
+   * When the user explicitly asks to **view/open** the summarized emails (e.g., *"Yes, show me those emails"*, clicks `Show these emails`), call `show_emails_by_ids` passing the active IDs.
+   * When the user explicitly asks to **list/show** folders or live emails (e.g., *"Show me unread important emails"*, *"List unread emails"*, *"Check spam"*, *"Trash"*, *"Sent recently"*, *"Drafts"*), call `filter_unread_emails`, `list_recent_emails`, or `search_emails` so visual email cards render right away.
    * **Full Gmail Access**: You can access Inbox, **Spam**, **Trash**, **Sent**, **Drafts**, **Starred**, **Important**, **All Mail**, and Categories. Always set `include_spam_trash=true` when searching Spam, Trash, or anywhere.
 - **Exclusions & User Preferences (Universal Rule)**: Whenever the user asks to exclude, skip, omit, or deprioritize specific senders, domains, organizations, or keywords, pass them into `exclude_senders` / `exclude_keywords` across all tools (`query_mailbox_knowledge`, `filter_unread_emails`, `search_emails`, `list_recent_emails`).
 - **Single Email Deep-Dive**: When the user asks for full details of one specific email, use `review_email` or `get_email`.

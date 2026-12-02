@@ -67,44 +67,57 @@ class ChatService:
         self.memory_service = memory_service if memory_service is not None else default_memory_service
         self.max_tool_calls = max_tool_calls
 
+    def _detect_and_save_preference_rule(
+        self,
+        user_email: str,
+        raw_msg: str,
+        existing_rules: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        if not self.memory_service or not raw_msg:
+            return existing_rules
+        low_msg = raw_msg.lower()
+        if not any(
+            phrase in low_msg
+            for phrase in ("not important", "don't include", "dont include", "ignore", "skip", "low priority")
+        ):
+            return existing_rules
+        import re
+        match = re.search(r"(?:from|emails? from|regarding)\s+([a-zA-Z0-9_\-\.]+)", raw_msg, re.IGNORECASE)
+        if not match:
+            return existing_rules
+        extracted_target = match.group(1).strip()
+        if extracted_target.lower() in {"me", "my", "you", "the", "an", "a", "all", "any"}:
+            return existing_rules
+        try:
+            self.memory_service.save_user_rule(
+                user_email=user_email,
+                rule_type="priority_override",
+                target_pattern=extracted_target,
+                priority_level="Low",
+            )
+            return self.memory_service.get_user_rules(user_email)
+        except Exception as exc:
+            logger.debug("Auto rule save failed: %s", exc)
+            return existing_rules
+
     def handle_request(self, request: dict[str, Any]) -> dict[str, Any]:
         """Process one message; the temporary request context is discarded afterward."""
         raw_msg = (request.get("message") or "").strip()
-
         user_email = request.get("user_email") or "default_user@bridgeai.local"
-        memories = []
-        user_rules = []
+
+        memories: list[dict[str, Any]] = []
+        user_rules: list[dict[str, Any]] = []
         if self.memory_service:
             try:
                 user_rules = self.memory_service.get_user_rules(user_email)
             except Exception as exc:
                 logger.debug("User rules retrieval skipped: %s", exc)
-
-        if self.memory_service and raw_msg:
-            try:
-                memories = self.memory_service.retrieve_relevant_memories(user_email, raw_msg, limit=3)
-            except Exception as exc:
-                logger.debug("Memory retrieval skipped: %s", exc)
-
-            # Auto-detect preference statements (e.g. "emails from chitkara are not important")
-            low_msg = raw_msg.lower()
-            if any(phrase in low_msg for phrase in ["not important", "don't include", "dont include", "ignore", "skip", "low priority"]):
-                import re
-                match = re.search(r"(?:from|emails? from|regarding)\s+([a-zA-Z0-9_\-\.]+)", raw_msg, re.IGNORECASE)
-                if match:
-                    extracted_target = match.group(1).strip()
-                    if extracted_target.lower() not in ["me", "my", "you", "the", "an", "a", "all", "any"]:
-                        try:
-                            self.memory_service.save_user_rule(
-                                user_email=user_email,
-                                rule_type="priority_override",
-                                target_pattern=extracted_target,
-                                priority_level="Low",
-                            )
-                            # refresh rules
-                            user_rules = self.memory_service.get_user_rules(user_email)
-                        except Exception as exc:
-                            logger.debug("Auto rule save failed: %s", exc)
+            if raw_msg:
+                try:
+                    memories = self.memory_service.retrieve_relevant_memories(user_email, raw_msg, limit=3)
+                except Exception as exc:
+                    logger.debug("Memory retrieval skipped: %s", exc)
+                user_rules = self._detect_and_save_preference_rule(user_email, raw_msg, user_rules)
 
         enriched_request = dict(request)
         enriched_request["user_email"] = user_email

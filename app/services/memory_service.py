@@ -9,6 +9,12 @@ import logging
 from typing import Any
 
 from app.core.config import settings
+from app.core.embeddings import (
+    EMBEDDING_DIM,
+    EMBEDDING_MODEL,
+    create_genai_client,
+    generate_single_embedding,
+)
 from app.core.logger import log_event, logger
 
 try:
@@ -18,16 +24,6 @@ try:
 except ImportError:
     HAS_POSTGRES = False
     logger.warning("psycopg2 or pgvector not installed. Background PostgreSQL memory disabled.")
-
-try:
-    from google import genai
-    from google.genai import types
-    HAS_GENAI = True
-except ImportError:
-    HAS_GENAI = False
-
-EMBEDDING_DIM = 768
-EMBEDDING_MODEL = "gemini-embedding-001"
 
 
 class MemoryService:
@@ -42,9 +38,8 @@ class MemoryService:
             self._ensure_schema()
 
     def _get_genai_client(self):
-        if self._client is None and HAS_GENAI:
-            api_key = settings.gemini_api_key
-            self._client = genai.Client(api_key=api_key) if api_key else genai.Client()
+        if self._client is None:
+            self._client = create_genai_client()
         return self._client
 
     def _get_connection(self):
@@ -155,22 +150,7 @@ class MemoryService:
 
     def generate_embedding(self, text: str) -> list[float] | None:
         """Generate a 768-dimensional embedding vector using Gemini."""
-        if not text or not text.strip():
-            return None
-        client = self._get_genai_client()
-        if not client:
-            return None
-        try:
-            res = client.models.embed_content(
-                model=EMBEDDING_MODEL,
-                contents=text.strip()[:2000],
-                config=types.EmbedContentConfig(output_dimensionality=EMBEDDING_DIM),
-            )
-            if res and res.embeddings:
-                return res.embeddings[0].values
-        except Exception as exc:
-            logger.debug("Failed to generate embedding for memory text: %s", exc)
-        return None
+        return generate_single_embedding(text, client=self._get_genai_client())
 
     def record_turn_async(
         self,

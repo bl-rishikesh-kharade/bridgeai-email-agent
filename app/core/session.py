@@ -110,3 +110,26 @@ def resolve_session_provider(
     except Exception:
         logger.debug("Silent session token resolution failed", exc_info=True)
         return fallback_provider, False
+
+
+def resolve_session_account(
+    request: Request,
+    response: Response | None,
+    oauth_manager: Any,
+    fallback_provider: Any,
+    default_email: str = "default_user@bridgeai.local",
+) -> tuple[Any, str]:
+    """Resolve active Gmail provider and authenticated user email in one call."""
+    active_provider, _ = resolve_session_provider(
+        request=request,
+        response=response,
+        oauth_manager=oauth_manager,
+        fallback_provider=fallback_provider,
+    )
+    user_email = None
+    try:
+        if hasattr(active_provider, "get_account_email"):
+            user_email = active_provider.get_account_email()
+    except Exception:
+        pass
+    return active_provider, (user_email or default_email)

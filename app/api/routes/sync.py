@@ -4,7 +4,7 @@ import hmac
 from fastapi import APIRouter, HTTPException, Request, Response
 
 from app.core.config import settings
-from app.core.session import SESSION_COOKIE_NAME, decode_session_token, resolve_session_provider
+from app.core.session import SESSION_COOKIE_NAME, decode_session_token, resolve_session_account
 from app.services.email_index_service import email_index_service
 from app.services.sync_worker import run_cron_sync
 
@@ -44,15 +44,14 @@ def build_router(oauth_manager, email_provider):
 
     @router.post("/now")
     def sync_now(request: Request, response: Response):
-        active_provider, _ = resolve_session_provider(
+        active_provider, user_email = resolve_session_account(
             request=request,
             response=response,
             oauth_manager=oauth_manager,
             fallback_provider=email_provider,
+            default_email="",
         )
-        try:
-            user_email = active_provider.get_account_email()
-        except Exception:
+        if not user_email:
             return {"synced": False, "indexed_count": 0, "backfill_completed": False}
 
         # Persist session cookie credentials into encrypted DB sync state if present
@@ -79,15 +78,14 @@ def build_router(oauth_manager, email_provider):
 
     @router.get("/status")
     def sync_status(request: Request, response: Response):
-        active_provider, _ = resolve_session_provider(
+        _, user_email = resolve_session_account(
             request=request,
             response=response,
             oauth_manager=oauth_manager,
             fallback_provider=email_provider,
+            default_email="",
         )
-        try:
-            user_email = active_provider.get_account_email()
-        except Exception:
+        if not user_email:
             return {"indexed_count": 0, "backfill_completed": False, "last_synced_at": None}
 
         state = email_index_service.get_sync_state(user_email)

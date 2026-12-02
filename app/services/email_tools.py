@@ -57,6 +57,9 @@ class SearchEmailsArgs(_Args):
 class KnowledgeQueryArgs(_Args):
     topic_query: str | None = Field(default=None, max_length=200)
     sender: str | None = Field(default=None, max_length=120)
+    email_ids: list[str] = Field(default_factory=list, max_length=50)
+    only_important: bool = False
+    unread_only: bool = False
     days_back: int | None = Field(default=None, ge=1, le=3650)
     limit: int = Field(default=15, ge=1, le=50)
     exclude_senders: list[str] = Field(default_factory=list)
@@ -89,13 +92,13 @@ class ToolOutcome:
 
 
 TOOL_DECLARATIONS = [
-    {"name": "query_mailbox_knowledge", "description": "Search the lightweight PostgreSQL/pgvector email knowledge index first (with automatic incremental sync & Gmail fallback) to summarize updates, topics, or messages from a person WITHOUT displaying email cards right away. Ideal for questions like 'anything about Gratuity?', 'any update from Anitha?', or checking topics across history/time windows (e.g. days_back=7 or 14 for recent updates, days_back=30/90 for older).", "parameters_json_schema": {"type": "object", "properties": {"topic_query": {"type": "string", "maxLength": 200}, "sender": {"type": "string", "maxLength": 120}, "days_back": {"type": "integer", "minimum": 1, "maximum": 3650}, "limit": {"type": "integer", "minimum": 1, "maximum": 50}, "exclude_senders": {"type": "array", "items": {"type": "string"}}, "exclude_keywords": {"type": "array", "items": {"type": "string"}}}, "additionalProperties": False}},
-    {"name": "show_emails_by_ids", "description": "Fetch exact Gmail emails by their IDs and render them as interactive visual email cards in the UI. Call this ONLY when the user wants to view/open the emails (e.g. clicks Yes / Show emails).", "parameters_json_schema": {"type": "object", "properties": {"email_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 50}}, "required": ["email_ids"], "additionalProperties": False}},
+    {"name": "query_mailbox_knowledge", "description": "Fetch and summarize emails in chat WITHOUT displaying visual cards right away. Use this for: (1) open-ended questions like 'is there anything important I should see?', 'what did I miss?' (set only_important=true, unread_only=true); (2) topic or person updates like 'anything about my refund?' or 'any update from Sarah?' (queries PostgreSQL/pgvector index first with Gmail fallback); and (3) summarizing already-shown or referenced emails when user says 'summarize them' or 'what do they say?' (pass email_ids from context).", "parameters_json_schema": {"type": "object", "properties": {"topic_query": {"type": "string", "maxLength": 200}, "sender": {"type": "string", "maxLength": 120}, "email_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 50}, "only_important": {"type": "boolean"}, "unread_only": {"type": "boolean"}, "days_back": {"type": "integer", "minimum": 1, "maximum": 3650}, "limit": {"type": "integer", "minimum": 1, "maximum": 50}, "exclude_senders": {"type": "array", "items": {"type": "string"}}, "exclude_keywords": {"type": "array", "items": {"type": "string"}}}, "additionalProperties": False}},
+    {"name": "show_emails_by_ids", "description": "Fetch exact Gmail emails by their IDs and render them as interactive visual email cards in the UI. Call this ONLY when the user explicitly wants to view/open the emails as cards (e.g. clicks 'Show emails' or says 'yes, show me those').", "parameters_json_schema": {"type": "object", "properties": {"email_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 50}}, "required": ["email_ids"], "additionalProperties": False}},
     {"name": "list_recent_emails", "description": "List recent emails directly from Gmail and render cards. Optionally specify 'folder' ('inbox', 'spam', 'trash', 'sent', 'drafts', 'starred', 'important', 'unread', 'promotions', 'social', 'updates', 'forums', or 'all') and/or set include_spam_trash=true. You can also exclude senders or keywords.", "parameters_json_schema": {"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 100}, "folder": {"type": "string", "enum": ["inbox", "all", "unread", "important_unread", "sent", "drafts", "spam", "trash", "starred", "important", "promotions", "social", "updates", "forums"]}, "include_spam_trash": {"type": "boolean"}, "exclude_senders": {"type": "array", "items": {"type": "string"}}, "exclude_keywords": {"type": "array", "items": {"type": "string"}}}, "additionalProperties": False}},
     {"name": "search_emails", "description": "Search ANY email directly in Gmail and render cards immediately. Supports Spam (query='in:spam', include_spam_trash=true), Trash (query='in:trash', include_spam_trash=true), Sent (query='in:sent'), Drafts (query='in:drafts'), All Mail (query='in:anywhere', include_spam_trash=true), or Categories. Supports unread_only, sender_only, dates (after:YYYY/MM/DD, newer_than:7d), and exclusions.", "parameters_json_schema": {"type": "object", "properties": {"query": {"type": "string", "minLength": 1, "maxLength": 200}, "sender_only": {"type": "boolean"}, "unread_only": {"type": "boolean"}, "include_spam_trash": {"type": "boolean"}, "exclude_senders": {"type": "array", "items": {"type": "string"}}, "exclude_keywords": {"type": "array", "items": {"type": "string"}}, "limit": {"type": "integer", "minimum": 1, "maximum": 100}}, "required": ["query"], "additionalProperties": False}},
     {"name": "get_email", "description": "Retrieve one exact email by ID (works for emails in any folder including Spam/Trash), or the selected/current email when email_id is omitted.", "parameters_json_schema": {"type": "object", "properties": {"email_id": {"type": "string", "maxLength": 256}}, "additionalProperties": False}},
     {"name": "review_email", "description": "Summarize and analyze one exact email, including priority and action items.", "parameters_json_schema": {"type": "object", "properties": {"email_id": {"type": "string", "maxLength": 256}}, "additionalProperties": False}},
-    {"name": "filter_unread_emails", "description": "Find unread emails from the user's mailbox and display them as cards. Use filter_id: 'unread' for all unread emails, or filter_id: 'important_unread' to filter by priority signals. You can supply exclude_senders and exclude_keywords.", "parameters_json_schema": {"type": "object", "properties": {"filter_id": {"type": "string", "enum": ["important_unread", "unread"]}, "limit": {"type": "integer", "minimum": 1, "maximum": 500}, "exclude_senders": {"type": "array", "items": {"type": "string"}}, "exclude_keywords": {"type": "array", "items": {"type": "string"}}}, "required": ["filter_id"], "additionalProperties": False}},
+    {"name": "filter_unread_emails", "description": "Find unread emails from the user's mailbox and display them immediately as visual cards. Use when user explicitly asks to show/list unread or unread important emails.", "parameters_json_schema": {"type": "object", "properties": {"filter_id": {"type": "string", "enum": ["important_unread", "unread"]}, "limit": {"type": "integer", "minimum": 1, "maximum": 500}, "exclude_senders": {"type": "array", "items": {"type": "string"}}, "exclude_keywords": {"type": "array", "items": {"type": "string"}}}, "required": ["filter_id"], "additionalProperties": False}},
 ]
 
 
@@ -196,10 +199,38 @@ class EmailAgentTools:
                 priority_overrides[target.lower()] = plevel
         return exclude_senders, exclude_keywords, priority_overrides
 
+    def _fetch_emails_by_ids(self, provider: Any, email_ids: list[str]) -> list[Any]:
+        if not email_ids:
+            return []
+        if hasattr(provider, "fetch_emails_by_ids"):
+            return provider.fetch_emails_by_ids(email_ids)
+        fetched = []
+        for eid in email_ids:
+            em = provider.get_email(eid)
+            if em is not None:
+                fetched.append(em)
+        return fetched
+
+    @staticmethod
+    def _email_to_knowledge_match(email: Any, *, priority: str | None = None, max_summary: int = 450) -> dict[str, Any]:
+        return {
+            "gmail_message_id": email.id,
+            "thread_id": getattr(email, "thread_id", None),
+            "sender_name": getattr(email, "sender_name", None) or str(email.sender),
+            "sender_email": str(email.sender),
+            "subject": email.subject,
+            "received_at": email.received_at.isoformat() if email.received_at else None,
+            "labels": list(getattr(email, "labels", []) or []),
+            "is_unread": not email.is_read,
+            "priority": priority,
+            "compact_summary": extract_clean_summary(email.body, max_length=max_summary, subject=email.subject)
+            or email.subject,
+        }
+
     def _query_mailbox_knowledge(self, args: KnowledgeQueryArgs, request_context: dict[str, Any]) -> ToolOutcome:
         provider = self._resolve_provider(request_context)
         user_email = request_context.get("user_email") or "default_user@bridgeai.local"
-        exclude_senders, exclude_keywords, _ = self._resolve_user_rules(
+        exclude_senders, exclude_keywords, priority_overrides = self._resolve_user_rules(
             request_context, args.exclude_senders, args.exclude_keywords
         )
 
@@ -207,105 +238,144 @@ class EmailAgentTools:
         older_available = False
         source = "gmail_live_summary"
 
-        if self.index_service and self.index_service.is_available():
-            source = "email_index_pgvector"
-            # Quick throttled incremental delta sync + small backfill step
-            self.index_service.sync_user_mailbox(
-                user_email,
-                provider,
-                max_new=60,
-                backfill_batch=40,
-                min_interval_seconds=60,
-                include_backfill=True,
-            )
-            res = self.index_service.search_index(
-                user_email,
-                topic_query=args.topic_query,
-                sender=args.sender,
-                days_back=args.days_back,
+        # 1. Explicit email_ids lookup (e.g. summarizing previously shown cards or active IDs in chat)
+        if args.email_ids:
+            source = "gmail_live_summary"
+            emails = self._fetch_emails_by_ids(provider, args.email_ids)
+            if emails:
+                ranked = self.signal_engine.filter_and_rank_emails(
+                    emails,
+                    only_important=False,
+                    limit=len(emails),
+                    priority_overrides=priority_overrides,
+                )
+                matches = [
+                    self._email_to_knowledge_match(em, priority=prio, max_summary=600)
+                    for em, prio in ranked
+                ]
+                if self.index_service and self.index_service.is_available():
+                    self.index_service.index_emails(user_email, [item[0] for item in ranked])
+
+        # 2. Conversational importance / unread triage without dumping cards immediately
+        elif (args.only_important or args.unread_only) and not (args.topic_query or args.sender):
+            source = "gmail_live_summary"
+            pool_limit = min(settings.max_email_list_limit, 60)
+            try:
+                raw_pool = (
+                    provider.list_filtered_emails("unread", limit=pool_limit)
+                    if args.unread_only
+                    else provider.list_emails(limit=pool_limit)
+                )
+            except Exception:
+                raw_pool = provider.list_emails(limit=pool_limit)
+            ranked = self.signal_engine.filter_and_rank_emails(
+                raw_pool,
+                only_important=args.only_important,
                 limit=args.limit,
                 exclude_senders=exclude_senders,
                 exclude_keywords=exclude_keywords,
+                priority_overrides=priority_overrides,
             )
-            matches = res.get("matches", [])
-            older_available = bool(res.get("older_available"))
+            matches = [
+                self._email_to_knowledge_match(em, priority=prio, max_summary=450)
+                for em, prio in ranked
+            ]
+            if ranked and self.index_service and self.index_service.is_available():
+                self.index_service.index_emails(user_email, [item[0] for item in ranked])
 
-            # On-demand Gmail catch-up if backfill hasn't reached that window/topic yet
-            if not matches:
-                caught_up = self.index_service.on_demand_catchup(
+        # 3. Topic / person knowledge search: DB + pgvector first, then on-demand & live fallback
+        else:
+            if self.index_service and self.index_service.is_available():
+                source = "email_index_pgvector"
+                self.index_service.sync_user_mailbox(
                     user_email,
                     provider,
+                    max_new=60,
+                    backfill_batch=40,
+                    min_interval_seconds=60,
+                    include_backfill=True,
+                )
+                res = self.index_service.search_index(
+                    user_email,
                     topic_query=args.topic_query,
                     sender=args.sender,
                     days_back=args.days_back,
-                    limit=min(args.limit * 2, 40),
-                )
-                if caught_up > 0:
-                    res = self.index_service.search_index(
-                        user_email,
-                        topic_query=args.topic_query,
-                        sender=args.sender,
-                        days_back=args.days_back,
-                        limit=args.limit,
-                        exclude_senders=exclude_senders,
-                        exclude_keywords=exclude_keywords,
-                    )
-                    matches = res.get("matches", [])
-                    older_available = bool(res.get("older_available"))
-
-        # Direct live summary fallback when DB index is unavailable (e.g. unit tests) or yielded 0 indexed hits
-        if not matches and (args.topic_query or args.sender):
-            from datetime import datetime, timedelta, timezone
-            is_gmail_provider = hasattr(provider, "fetch_history_changes")
-            try:
-                if is_gmail_provider:
-                    terms = []
-                    if args.sender:
-                        terms.append(f'from:"{args.sender.strip()}"')
-                    if args.topic_query:
-                        terms.append(" ".join(args.topic_query.split())[:100])
-                    if args.days_back:
-                        after_dt = datetime.now(timezone.utc) - timedelta(days=args.days_back)
-                        terms.append(f"after:{after_dt.strftime('%Y/%m/%d')}")
-                    raw = provider.search_emails(" ".join(terms).strip(), limit=min(args.limit, 25))
-                else:
-                    plain_q = " ".join(p for p in (args.sender, args.topic_query) if p).strip()
-                    raw = provider.search_emails(
-                        plain_q,
-                        limit=min(args.limit, 25),
-                        sender_only=bool(args.sender and not args.topic_query),
-                    )
-                    if args.days_back:
-                        cutoff = datetime.now(timezone.utc) - timedelta(days=args.days_back)
-                        raw = [
-                            e for e in raw
-                            if getattr(e, "received_at", None) is None
-                            or (e.received_at.replace(tzinfo=timezone.utc) if e.received_at.tzinfo is None else e.received_at) >= cutoff
-                        ]
-            except Exception:
-                raw = []
-            if raw:
-                ranked = self.signal_engine.filter_and_rank_emails(
-                    raw,
-                    only_important=False,
                     limit=args.limit,
                     exclude_senders=exclude_senders,
                     exclude_keywords=exclude_keywords,
                 )
-                for email, _prio in ranked:
-                    matches.append({
-                        "gmail_message_id": email.id,
-                        "thread_id": email.thread_id,
-                        "sender_name": getattr(email, "sender_name", None) or str(email.sender),
-                        "sender_email": str(email.sender),
-                        "subject": email.subject,
-                        "received_at": email.received_at.isoformat() if email.received_at else None,
-                        "labels": list(getattr(email, "labels", []) or []),
-                        "is_unread": not email.is_read,
-                        "compact_summary": extract_clean_summary(email.body, max_length=260, subject=email.subject) or email.subject,
-                    })
-                if self.index_service and self.index_service.is_available():
-                    self.index_service.index_emails(user_email, [item[0] for item in ranked])
+                matches = res.get("matches", [])
+                older_available = bool(res.get("older_available"))
+
+                # On-demand Gmail catch-up if backfill hasn't reached that window/topic yet
+                if not matches:
+                    caught_up = self.index_service.on_demand_catchup(
+                        user_email,
+                        provider,
+                        topic_query=args.topic_query,
+                        sender=args.sender,
+                        days_back=args.days_back,
+                        limit=min(args.limit * 2, 40),
+                    )
+                    if caught_up > 0:
+                        res = self.index_service.search_index(
+                            user_email,
+                            topic_query=args.topic_query,
+                            sender=args.sender,
+                            days_back=args.days_back,
+                            limit=args.limit,
+                            exclude_senders=exclude_senders,
+                            exclude_keywords=exclude_keywords,
+                        )
+                        matches = res.get("matches", [])
+                        older_available = bool(res.get("older_available"))
+
+            # Direct live summary fallback when DB index is unavailable or yielded 0 indexed hits
+            if not matches and (args.topic_query or args.sender):
+                from datetime import datetime, timedelta, timezone
+                is_gmail_provider = hasattr(provider, "fetch_history_changes")
+                try:
+                    if is_gmail_provider:
+                        terms = []
+                        if args.sender:
+                            terms.append(f'from:"{args.sender.strip()}"')
+                        if args.topic_query:
+                            terms.append(" ".join(args.topic_query.split())[:100])
+                        if args.days_back:
+                            after_dt = datetime.now(timezone.utc) - timedelta(days=args.days_back)
+                            terms.append(f"after:{after_dt.strftime('%Y/%m/%d')}")
+                        raw = provider.search_emails(" ".join(terms).strip(), limit=min(args.limit, 25))
+                    else:
+                        plain_q = " ".join(p for p in (args.sender, args.topic_query) if p).strip()
+                        raw = provider.search_emails(
+                            plain_q,
+                            limit=min(args.limit, 25),
+                            sender_only=bool(args.sender and not args.topic_query),
+                        )
+                        if args.days_back:
+                            cutoff = datetime.now(timezone.utc) - timedelta(days=args.days_back)
+                            raw = [
+                                e for e in raw
+                                if getattr(e, "received_at", None) is None
+                                or (e.received_at.replace(tzinfo=timezone.utc) if e.received_at.tzinfo is None else e.received_at) >= cutoff
+                            ]
+                except Exception:
+                    raw = []
+                if raw:
+                    ranked = self.signal_engine.filter_and_rank_emails(
+                        raw,
+                        only_important=False,
+                        limit=args.limit,
+                        exclude_senders=exclude_senders,
+                        exclude_keywords=exclude_keywords,
+                        priority_overrides=priority_overrides,
+                    )
+                    matches = [
+                        self._email_to_knowledge_match(em, priority=prio, max_summary=320)
+                        for em, prio in ranked
+                    ]
+                    if self.index_service and self.index_service.is_available():
+                        self.index_service.index_emails(user_email, [item[0] for item in ranked])
 
         matched_ids = [m["gmail_message_id"] for m in matches if m.get("gmail_message_id")]
         return ToolOutcome(
@@ -328,14 +398,7 @@ class EmailAgentTools:
         target_ids = list(args.email_ids or []) or list(request_context.get("context_email_ids") or [])
         if not target_ids:
             return ToolOutcome({"error": "No matching email IDs were specified to display."})
-        if hasattr(provider, "fetch_emails_by_ids"):
-            emails = provider.fetch_emails_by_ids(target_ids)
-        else:
-            emails = []
-            for eid in target_ids:
-                em = provider.get_email(eid)
-                if em is not None:
-                    emails.append(em)
+        emails = self._fetch_emails_by_ids(provider, target_ids)
         ranked = self.signal_engine.filter_and_rank_emails(emails, only_important=False, limit=len(emails) or 1)
         ordered = [item[0] for item in ranked]
         reviews = [{"email_id": item[0].id, "priority": item[1]} for item in ranked]
@@ -481,6 +544,7 @@ class EmailAgentTools:
                     "exclude_senders": exclude_senders,
                     "exclude_keywords": exclude_keywords,
                     "used_recent_window": False,
+                    "emails": [self._email_brief(email) for email in emails],
                 },
                 emails=emails,
                 reviews=reviews,
@@ -506,6 +570,7 @@ class EmailAgentTools:
                 "count": len(emails),
                 "strategy": "gmail",
                 "used_recent_window": False,
+                "emails": [self._email_brief(email) for email in emails],
             },
             emails=emails,
             reviews=reviews,

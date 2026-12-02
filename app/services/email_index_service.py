@@ -11,6 +11,12 @@ from typing import Any
 
 from app.core.config import settings
 from app.core.crypto import decrypt_json, encrypt_json
+from app.core.embeddings import (
+    EMBEDDING_DIM,
+    EMBEDDING_MODEL,
+    create_genai_client,
+    generate_embeddings_batch as shared_generate_embeddings_batch,
+)
 from app.core.logger import log_event, logger
 from app.services.email_summary import extract_clean_summary, extract_meeting_url
 
@@ -22,15 +28,6 @@ try:
 except ImportError:
     HAS_POSTGRES = False
 
-try:
-    from google import genai
-    from google.genai import types
-    HAS_GENAI = True
-except ImportError:
-    HAS_GENAI = False
-
-EMBEDDING_DIM = 768
-EMBEDDING_MODEL = "gemini-embedding-001"
 _BOILERPLATE_SUBJ_PREFIX = re.compile(r"^(?:(?:re|fw|fwd)\s*:\s*)+", re.IGNORECASE)
 
 
@@ -88,9 +85,8 @@ class EmailIndexService:
             return self._sync_locks[user_email]
 
     def _get_genai_client(self):
-        if self._client is None and HAS_GENAI:
-            api_key = settings.gemini_api_key
-            self._client = genai.Client(api_key=api_key) if api_key else genai.Client()
+        if self._client is None:
+            self._client = create_genai_client()
         return self._client
 
     def _get_connection(self):
@@ -151,41 +147,7 @@ class EmailIndexService:
 
     def generate_embeddings_batch(self, texts: list[str]) -> list[list[float] | None]:
         """Generate 768-dim embeddings in chunks of 50 with graceful per-item fallback."""
-        if not texts:
-            return []
-        client = self._get_genai_client()
-        if not client:
-            return [None] * len(texts)
-
-        results: list[list[float] | None] = [None] * len(texts)
-        chunk_size = 50
-        for start in range(0, len(texts), chunk_size):
-            chunk = [t.strip()[:1800] if t and t.strip() else "empty" for t in texts[start : start + chunk_size]]
-            try:
-                res = client.models.embed_content(
-                    model=EMBEDDING_MODEL,
-                    contents=chunk,
-                    config=types.EmbedContentConfig(output_dimensionality=EMBEDDING_DIM),
-                )
-                if res and res.embeddings and len(res.embeddings) == len(chunk):
-                    for offset, emb in enumerate(res.embeddings):
-                        results[start + offset] = emb.values
-                    continue
-            except Exception as exc:
-                logger.debug("Batch embedding chunk failed, falling back to single items: %s", exc)
-
-            for offset, single_text in enumerate(chunk):
-                try:
-                    res = client.models.embed_content(
-                        model=EMBEDDING_MODEL,
-                        contents=single_text,
-                        config=types.EmbedContentConfig(output_dimensionality=EMBEDDING_DIM),
-                    )
-                    if res and res.embeddings:
-                        results[start + offset] = res.embeddings[0].values
-                except Exception:
-                    results[start + offset] = None
-        return results
+        return shared_generate_embeddings_batch(texts, client=self._get_genai_client())
 
     def save_user_credentials(self, user_email: str, token_data: dict[str, Any]) -> bool:
         """Persist encrypted OAuth credentials so background sync works while user is offline."""

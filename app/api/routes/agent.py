@@ -1,7 +1,7 @@
 import logging
 from fastapi import APIRouter, Request, Response
 
-from app.core.session import resolve_session_provider
+from app.core.session import resolve_session_account
 from app.schemas.agent import AgentChatRequest, AgentChatResponse, MarkEmailsReadRequest, MarkEmailsReadResponse
 from app.services.email_summary import batch_summarize_emails, extract_clean_summary, extract_meeting_url
 
@@ -14,20 +14,12 @@ def build_router(chat_service, email_provider, oauth_manager=None):
     @router.post("/chat", response_model=AgentChatResponse)
     def chat(request: AgentChatRequest, http_request: Request, http_response: Response):
         try:
-            active_provider, _ = resolve_session_provider(
+            active_provider, user_email = resolve_session_account(
                 request=http_request,
                 response=http_response,
                 oauth_manager=oauth_manager,
                 fallback_provider=email_provider,
             )
-            user_email = None
-            try:
-                if hasattr(active_provider, "get_account_email"):
-                    user_email = active_provider.get_account_email()
-            except Exception:
-                pass
-            if not user_email:
-                user_email = "default_user@bridgeai.local"
 
             result = chat_service.handle_request({
                 "message": request.message,
@@ -89,7 +81,7 @@ def build_router(chat_service, email_provider, oauth_manager=None):
 
     @router.post("/emails/mark-read", response_model=MarkEmailsReadResponse)
     def mark_emails_read(request: MarkEmailsReadRequest, http_request: Request, http_response: Response):
-        active_provider, _ = resolve_session_provider(
+        active_provider, _ = resolve_session_account(
             request=http_request,
             response=http_response,
             oauth_manager=oauth_manager,
@@ -104,20 +96,12 @@ def build_router(chat_service, email_provider, oauth_manager=None):
 
     @router.post("/memory/clear")
     def clear_memory(http_request: Request, http_response: Response):
-        active_provider, _ = resolve_session_provider(
+        _, user_email = resolve_session_account(
             request=http_request,
             response=http_response,
             oauth_manager=oauth_manager,
             fallback_provider=email_provider,
         )
-        user_email = None
-        try:
-            if hasattr(active_provider, "get_account_email"):
-                user_email = active_provider.get_account_email()
-        except Exception:
-            pass
-        if not user_email:
-            user_email = "default_user@bridgeai.local"
 
         mem_service = getattr(chat_service, "memory_service", None)
         cleared = mem_service.clear_memories(user_email) if mem_service else 0
