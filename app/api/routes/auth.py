@@ -16,12 +16,19 @@ from app.integrations.email.gmail_provider import GmailEmailProvider, GmailProvi
 from app.services.email_index_service import email_index_service
 
 
+_NO_CACHE_HEADERS = {
+    "Cache-Control": "no-cache, no-store, must-revalidate, max-age=0",
+    "Pragma": "no-cache",
+    "Expires": "0",
+}
+
+
 def build_router(oauth_manager, email_provider):
     router = APIRouter(prefix="/auth", tags=["auth"])
 
     @router.get("/status")
     def status(request: Request, response: Response):
-        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+        response.headers.update(_NO_CACHE_HEADERS)
         # 1. Check browser session cookie (Web / Vercel mode)
         auth_cookie = request.cookies.get(SESSION_COOKIE_NAME)
         if auth_cookie:
@@ -72,7 +79,7 @@ def build_router(oauth_manager, email_provider):
             redirect_uri = redirect_uri.replace("http://", "https://", 1)
         try:
             auth_url, code_verifier = oauth_manager.get_authorization_url(redirect_uri)
-            response = RedirectResponse(auth_url)
+            response = RedirectResponse(auth_url, headers=_NO_CACHE_HEADERS)
             if code_verifier:
                 response.set_cookie(
                     key="bridgeai_code_verifier",
@@ -109,10 +116,7 @@ def build_router(oauth_manager, email_provider):
             if token_dict.get("email") and token_dict.get("refresh_token"):
                 email_index_service.save_user_credentials(token_dict["email"], token_dict)
 
-            response = RedirectResponse(url="/", status_code=303)
-            response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate, max-age=0"
-            response.headers["Pragma"] = "no-cache"
-            response.headers["Expires"] = "0"
+            response = RedirectResponse(url="/", status_code=303, headers=_NO_CACHE_HEADERS)
             response.delete_cookie("bridgeai_code_verifier", path="/")
             # Persist session with 30-day lifetime
             set_session_cookie(response, token_dict, request)
