@@ -1,7 +1,7 @@
 """Lightweight Email Knowledge Index & Sync Service (PostgreSQL + pgvector).
 
 Stores ONLY compact metadata, extracted 1-2 sentence takeaways, topic tags, and
-768-dim semantic embeddings. Raw email bodies stay strictly in Gmail.
+384-dim semantic embeddings. Raw email bodies stay strictly in Gmail.
 """
 
 from datetime import datetime, timedelta, timezone
@@ -14,7 +14,7 @@ from app.core.crypto import decrypt_json, encrypt_json
 from app.core.embeddings import (
     EMBEDDING_DIM,
     EMBEDDING_MODEL,
-    create_genai_client,
+    create_embedding_model,
     generate_embeddings_batch as shared_generate_embeddings_batch,
 )
 from app.core.logger import log_event, logger
@@ -84,9 +84,9 @@ class EmailIndexService:
                 self._sync_locks[user_email] = threading.Lock()
             return self._sync_locks[user_email]
 
-    def _get_genai_client(self):
+    def _get_embedding_model(self):
         if self._client is None:
-            self._client = create_genai_client()
+            self._client = create_embedding_model()
         return self._client
 
     def _get_connection(self):
@@ -139,15 +139,47 @@ class EmailIndexService:
                             updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
                         );
                     """)
+                    cur.execute(
+                        """
+                        SELECT format_type(a.atttypid, a.atttypmod)
+                        FROM pg_attribute a
+                        JOIN pg_class c ON a.attrelid = c.oid
+                        JOIN pg_namespace n ON c.relnamespace = n.oid
+                        WHERE n.nspname = 'public'
+                          AND c.relname = 'email_index'
+                          AND a.attname = 'embedding'
+                          AND NOT a.attisdropped;
+                        """
+                    )
+                    col_row = cur.fetchone()
+                    expected_type = f"vector({EMBEDDING_DIM})"
+                    if col_row and col_row[0] and col_row[0] != expected_type:
+                        cur.execute("UPDATE email_index SET embedding = NULL;")
+                        cur.execute(f"ALTER TABLE email_index ALTER COLUMN embedding TYPE {expected_type};")
+                        cur.execute("UPDATE mailbox_sync_state SET backfill_completed = FALSE, backfill_page_token = NULL;")
+                        log_event(
+                            "email_index.schema.migrated_embedding_dim",
+                            from_type=col_row[0],
+                            to_dim=EMBEDDING_DIM,
+                        )
                 conn.commit()
             self._initialized = True
-            log_event("email_index.schema.initialized")
+            log_event("email_index.schema.initialized", embedding_model=EMBEDDING_MODEL)
         except Exception as exc:
             logger.warning("Could not initialize email_index schema: %s", exc)
 
-    def generate_embeddings_batch(self, texts: list[str]) -> list[list[float] | None]:
-        """Generate 768-dim embeddings in chunks of 50 with graceful per-item fallback."""
-        return shared_generate_embeddings_batch(texts, client=self._get_genai_client())
+    def generate_embeddings_batch(
+        self,
+        texts: list[str],
+        *,
+        is_query: bool = False,
+    ) -> list[list[float] | None]:
+        """Generate 384-dim embeddings locally in chunks with graceful per-item fallback."""
+        return shared_generate_embeddings_batch(
+            texts,
+            client=self._get_embedding_model(),
+            is_query=is_query,
+        )
 
     def save_user_credentials(self, user_email: str, token_data: dict[str, Any]) -> bool:
         """Persist encrypted OAuth credentials so background sync works while user is offline."""
@@ -665,7 +697,7 @@ class EmailIndexService:
         query_vec = None
         clean_topic = (topic_query or "").strip()
         if clean_topic:
-            vecs = self.generate_embeddings_batch([clean_topic])
+            vecs = self.generate_embeddings_batch([clean_topic], is_query=True)
             query_vec = vecs[0] if vecs else None
 
         try:

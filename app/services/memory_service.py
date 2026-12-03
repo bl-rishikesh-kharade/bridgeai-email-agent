@@ -12,7 +12,7 @@ from app.core.config import settings
 from app.core.embeddings import (
     EMBEDDING_DIM,
     EMBEDDING_MODEL,
-    create_genai_client,
+    create_embedding_model,
     generate_single_embedding,
 )
 from app.core.logger import log_event, logger
@@ -37,9 +37,9 @@ class MemoryService:
         if self.database_url and HAS_POSTGRES:
             self._ensure_schema()
 
-    def _get_genai_client(self):
+    def _get_embedding_model(self):
         if self._client is None:
-            self._client = create_genai_client()
+            self._client = create_embedding_model()
         return self._client
 
     def _get_connection(self):
@@ -53,7 +53,7 @@ class MemoryService:
         return conn
 
     def _ensure_schema(self) -> None:
-        """Create extension, tables, and indexes if they do not exist."""
+        """Create extension, tables, indexes, and migrate vector column dimension if needed."""
         try:
             with self._get_connection() as conn:
                 with conn.cursor() as cur:
@@ -82,9 +82,31 @@ class MemoryService:
                         );
                         CREATE INDEX IF NOT EXISTS idx_user_rules_email ON user_email_rules(user_email);
                     """)
+                    cur.execute(
+                        """
+                        SELECT format_type(a.atttypid, a.atttypmod)
+                        FROM pg_attribute a
+                        JOIN pg_class c ON a.attrelid = c.oid
+                        JOIN pg_namespace n ON c.relnamespace = n.oid
+                        WHERE n.nspname = 'public'
+                          AND c.relname = 'chat_memories'
+                          AND a.attname = 'embedding'
+                          AND NOT a.attisdropped;
+                        """
+                    )
+                    col_row = cur.fetchone()
+                    expected_type = f"vector({EMBEDDING_DIM})"
+                    if col_row and col_row[0] and col_row[0] != expected_type:
+                        cur.execute("UPDATE chat_memories SET embedding = NULL;")
+                        cur.execute(f"ALTER TABLE chat_memories ALTER COLUMN embedding TYPE {expected_type};")
+                        log_event(
+                            "memory.schema.migrated_embedding_dim",
+                            from_type=col_row[0],
+                            to_dim=EMBEDDING_DIM,
+                        )
                 conn.commit()
             self._initialized = True
-            log_event("memory.schema.initialized", database="neon_pgvector")
+            log_event("memory.schema.initialized", database="neon_pgvector", embedding_model=EMBEDDING_MODEL)
         except Exception as exc:
             logger.warning("Could not initialize memory schema in PostgreSQL: %s", exc)
 
@@ -148,9 +170,13 @@ class MemoryService:
             logger.warning("Failed to save user rule in PostgreSQL: %s", exc)
             return False
 
-    def generate_embedding(self, text: str) -> list[float] | None:
-        """Generate a 768-dimensional embedding vector using Gemini."""
-        return generate_single_embedding(text, client=self._get_genai_client())
+    def generate_embedding(self, text: str, *, is_query: bool = False) -> list[float] | None:
+        """Generate a 384-dimensional local embedding vector using FastEmbed (BAAI/bge-small-en-v1.5)."""
+        return generate_single_embedding(
+            text,
+            client=self._get_embedding_model(),
+            is_query=is_query,
+        )
 
     def record_turn_async(
         self,
@@ -187,7 +213,7 @@ class MemoryService:
 
         # Build text to embed: combination of user intent and agent outcome
         content_to_embed = f"User asked: {clean_user_msg}\nAssistant response: {clean_agent_resp[:500]}"
-        embedding = self.generate_embedding(content_to_embed)
+        embedding = self.generate_embedding(content_to_embed, is_query=False)
 
         try:
             with self._get_connection() as conn:
@@ -225,7 +251,7 @@ class MemoryService:
         if not self.database_url or not HAS_POSTGRES or not query or not query.strip():
             return []
 
-        query_vec = self.generate_embedding(query.strip())
+        query_vec = self.generate_embedding(query.strip(), is_query=True)
         if not query_vec:
             return []
 

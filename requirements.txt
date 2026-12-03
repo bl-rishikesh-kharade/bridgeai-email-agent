@@ -11,4 +11,5 @@ email-validator
 psycopg2-binary
 pgvector
 groq
+fastembed
 cryptography

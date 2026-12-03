@@ -30,7 +30,10 @@ class Settings(BaseSettings):
     groq_model: str = Field(default="qwen/qwen3.8-27b", min_length=1, max_length=100)
     groq_fallback_model: str = Field(default="openai/gpt-oss-120b", min_length=1, max_length=100)
 
-    # Gemini (Fallback & embedding engine)
+    # Local Free Embeddings (FastEmbed ONNX CPU - BAAI/bge-small-en-v1.5)
+    embedding_model: str = Field(default="BAAI/bge-small-en-v1.5", min_length=1, max_length=150)
+
+    # Gemini (Optional chat fallback)
     gemini_api_key: str | None = None
     gemini_model: str = Field(default="gemini-3.5-flash-lite", min_length=1, max_length=100)
     gemini_temperature: float = Field(default=0.2, ge=0, le=2)

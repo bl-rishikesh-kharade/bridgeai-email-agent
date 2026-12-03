@@ -30,7 +30,7 @@ def test_memory_service_record_and_retrieve_mocked(mock_connect):
     mock_conn.cursor.return_value.__enter__.return_value = mock_cur
 
     mem_service = MemoryService(database_url="postgresql://fake:fake@localhost/fake")
-    mem_service.generate_embedding = MagicMock(return_value=[0.1] * 768)
+    mem_service.generate_embedding = MagicMock(return_value=[0.1] * 384)
 
     # Test record_turn
     success = mem_service.record_turn(
