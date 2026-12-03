@@ -69,6 +69,14 @@ function formatReceivedDate(dateStr?: string | null): string {
   }
 }
 
+function getAvatarToneIndex(seed: string): number {
+  let hash = 0;
+  for (let i = 0; i < seed.length; i += 1) {
+    hash = (hash * 31 + seed.charCodeAt(i)) >>> 0;
+  }
+  return hash % 5;
+}
+
 export const EmailCard: React.FC<EmailCardProps> = ({
   email,
   isSelected,
@@ -78,6 +86,7 @@ export const EmailCard: React.FC<EmailCardProps> = ({
   const formattedDate = formatReceivedDate(email.received_at);
   const { displayName, address, initials } = parseSender(email.sender);
   const priorityClass = email.priority ? `priority-${email.priority.toLowerCase()}` : "";
+  const avatarToneClass = `avatar-tone-${getAvatarToneIndex(displayName || email.sender)}`;
   const actionItems = (email.action_items || []).slice(0, 2);
 
   return (
@@ -104,7 +113,7 @@ export const EmailCard: React.FC<EmailCardProps> = ({
             )}
           </div>
 
-          <span className="sender-avatar" aria-hidden="true">
+          <span className={`sender-avatar ${avatarToneClass}`} aria-hidden="true">
             {initials}
           </span>
 

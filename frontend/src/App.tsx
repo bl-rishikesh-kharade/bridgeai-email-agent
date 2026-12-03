@@ -188,7 +188,7 @@ function App() {
     document.documentElement.style.colorScheme = resolvedTheme;
     const themeMeta = document.querySelector('meta[name="theme-color"]');
     if (themeMeta) {
-      themeMeta.setAttribute("content", resolvedTheme === "dark" ? "#09090b" : "#ffffff");
+      themeMeta.setAttribute("content", resolvedTheme === "dark" ? "#0b0f19" : "#f8fafc");
     }
   }, [themeMode, resolvedTheme]);
 
