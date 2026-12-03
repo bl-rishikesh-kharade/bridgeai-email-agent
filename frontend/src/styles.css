@@ -1224,9 +1224,17 @@ p {
   height: 34px;
   display: grid;
   place-items: center;
-  color: var(--accent-ink);
-  background: var(--accent);
+  color: var(--ink);
+  background: var(--surface-subtle);
+  border: 1px solid var(--line-hover);
   border-radius: 10px;
+  box-shadow: 0 1px 2px rgba(9, 9, 11, 0.04);
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.brand:hover .brand-mark {
+  background: var(--surface);
+  border-color: var(--ink);
 }
 
 .brand-text {
