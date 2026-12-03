@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
+  ArrowUpRight,
   LoaderCircle,
   Mail,
   RefreshCw,
+  Send,
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
@@ -13,7 +16,6 @@ import type {
   ChatEmailOption,
   ChatResponse,
   Message,
-  QuickPromptItem,
   ThemeMode,
 } from "./types";
 import { Navbar } from "./components/Navbar";
@@ -66,7 +68,12 @@ function loadSessionMessages(): Message[] {
   return [];
 }
 
-const QUICK_PROMPTS: QuickPromptItem[] = [
+const STARTER_PROMPTS: Array<{
+  label: string;
+  prompt: string;
+  filterId?: "important_unread";
+  icon: "important" | "unread" | "spam" | "sent";
+}> = [
   {
     label: "Unread important",
     prompt: "Show my unread important emails",
@@ -500,8 +507,6 @@ function App() {
     );
   }
 
-  const statusLabel = busy ? loadingText : "Idle";
-
   // Connected Chat Workspace (Top Navbar + Minimal Clean Canvas)
   return (
     <div className="app-shell">
@@ -527,22 +532,36 @@ function App() {
               <div className="empty-state">
                 <div className="empty-hero">
                   <h1>What&apos;s on the agenda today?</h1>
-                </div>
-
-                <div className="empty-bot-banner" role="note">
-                  <strong>BridgeAI:</strong> Hello! Tap the <strong>+</strong> button or ask me anything about your emails.
+                  <p>Ask BridgeAI across Inbox, Spam, Sent, and instant summaries.</p>
                 </div>
 
                 <ChatComposer
                   draft={draft}
                   busy={busy}
                   error={error}
-                  statusLabel={statusLabel}
-                  quickPrompts={QUICK_PROMPTS}
                   centered
                   onDraftChange={setDraft}
                   onSubmitMessage={(text, filterId) => void submitMessage(text, filterId)}
                 />
+
+                <div className="starter-grid">
+                  {STARTER_PROMPTS.map((item) => (
+                    <button
+                      key={item.label}
+                      type="button"
+                      className="starter-pill"
+                      disabled={busy}
+                      onClick={() => void submitMessage(item.prompt, item.filterId)}
+                    >
+                      {item.icon === "important" && <Sparkles size={13} />}
+                      {item.icon === "unread" && <Mail size={13} />}
+                      {item.icon === "spam" && <AlertTriangle size={13} />}
+                      {item.icon === "sent" && <Send size={13} />}
+                      <span>{item.label}</span>
+                      <ArrowUpRight size={12} className="starter-arrow" />
+                    </button>
+                  ))}
+                </div>
               </div>
 
               <div className="empty-footer">
@@ -654,8 +673,6 @@ function App() {
                   draft={draft}
                   busy={busy}
                   error={error}
-                  statusLabel={statusLabel}
-                  quickPrompts={QUICK_PROMPTS}
                   onDraftChange={setDraft}
                   onSubmitMessage={(text, filterId) => void submitMessage(text, filterId)}
                 />

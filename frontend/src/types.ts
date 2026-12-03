@@ -43,11 +43,4 @@ export type Message = {
   referencedEmailIds?: string[];
 };
 
-export type QuickPromptItem = {
-  label: string;
-  prompt: string;
-  filterId?: "important_unread";
-  icon: "important" | "unread" | "spam" | "sent";
-};
-
 export type ThemeMode = "system" | "light" | "dark";

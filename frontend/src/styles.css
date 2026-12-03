@@ -462,6 +462,10 @@ p {
 }
 
 .empty-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
   text-align: center;
 }
 
@@ -469,23 +473,67 @@ p {
   margin: 0;
   color: var(--ink);
   font-family: Georgia, "Times New Roman", serif;
-  font-size: clamp(24px, 3.2vw, 31px);
+  font-size: clamp(24px, 3.4vw, 33px);
   font-weight: 700;
-  letter-spacing: -0.015em;
-  line-height: 1.25;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
 }
 
-.empty-bot-banner {
-  width: 100%;
-  max-width: 640px;
-  padding: 13px 16px;
-  border-radius: 10px;
-  background: var(--surface-subtle);
-  color: var(--ink);
-  font-family: Georgia, "Times New Roman", serif;
-  font-size: 13.5px;
-  line-height: 1.45;
-  text-align: left;
+.empty-hero p {
+  max-width: 440px;
+  margin: 0;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.starter-grid {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  max-width: 580px;
+}
+
+.starter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 14px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--ink-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.16s ease;
+}
+
+.starter-pill svg:first-child {
+  color: var(--accent);
+}
+
+.starter-arrow {
+  color: var(--muted-light);
+  transition: transform 0.16s ease, color 0.16s ease;
+}
+
+.starter-pill:hover:not(:disabled) {
+  color: var(--accent);
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  transform: translateY(-1px);
+}
+
+.starter-pill:hover:not(:disabled) .starter-arrow {
+  color: var(--accent);
+  transform: translate(1px, -1px);
+}
+
+.starter-pill:disabled {
+  opacity: 0.55;
+  cursor: wait;
 }
 
 .empty-footer {
@@ -966,13 +1014,13 @@ p {
 }
 
 /* ==========================================================================
-   Pill Composer (Idle Label + '+' Menu + Soft Blue Send Circle)
+   Centered & Docked Pill Composer
    ========================================================================== */
 .composer-dock-wrap {
   flex: 0 0 auto;
   width: 100%;
   background: var(--surface);
-  padding: 4px 20px max(12px, env(safe-area-inset-bottom));
+  padding: 6px 20px max(12px, env(safe-area-inset-bottom));
 }
 
 .composer-dock-wrap .composer {
@@ -1001,30 +1049,57 @@ p {
   text-align: left;
 }
 
-.composer-status-row {
+.composer-shortcuts {
   display: flex;
   align-items: center;
-  padding: 0 6px 5px;
+  gap: 6px;
+  margin-bottom: 8px;
+  overflow-x: auto;
+  scrollbar-width: none;
 }
 
-.composer-status-label {
-  color: var(--muted);
-  font-family: Georgia, "Times New Roman", serif;
-  font-size: 12px;
+.composer-shortcuts::-webkit-scrollbar {
+  display: none;
 }
 
-.composer-status-label.is-busy {
+.shortcut-chip {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  color: var(--ink-secondary);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.shortcut-chip svg {
   color: var(--accent);
 }
 
+.shortcut-chip:hover:not(:disabled) {
+  color: var(--accent);
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.shortcut-chip:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
 .composer-box {
-  position: relative;
   display: flex;
   align-items: flex-end;
-  gap: 8px;
-  padding: 8px 10px;
+  gap: 10px;
+  padding: 9px 10px 9px 18px;
   border: 1px solid var(--input-border);
-  border-radius: 28px;
+  border-radius: 26px;
   background: var(--surface);
   box-shadow: var(--shadow-card);
   transition: border-color 0.16s ease, box-shadow 0.16s ease;
@@ -1035,84 +1110,12 @@ p {
   box-shadow: 0 0 0 3px var(--accent-ring), var(--shadow-card);
 }
 
-.composer-plus-wrap {
-  position: relative;
-  flex: 0 0 auto;
-}
-
-.composer-plus-button {
-  width: 34px;
-  height: 34px;
-  display: grid;
-  place-items: center;
-  border: 0;
-  border-radius: 999px;
-  background: transparent;
-  color: var(--ink-secondary);
-  cursor: pointer;
-  transition: background 0.14s ease, color 0.14s ease;
-}
-
-.composer-plus-button:hover:not(:disabled),
-.composer-plus-button.is-open {
-  background: var(--surface-subtle);
-  color: var(--ink);
-}
-
-.composer-plus-button:disabled {
-  opacity: 0.45;
-  cursor: wait;
-}
-
-.plus-menu-popover {
-  position: absolute;
-  bottom: calc(100% + 10px);
-  left: 0;
-  width: 210px;
-  padding: 6px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--surface);
-  box-shadow: var(--shadow-popover);
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  z-index: 40;
-  animation: popover-in 0.14s ease-out;
-}
-
-.plus-menu-item {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  padding: 8px 10px;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--ink);
-  font-size: 13px;
-  font-weight: 500;
-  cursor: pointer;
-  text-align: left;
-  transition: background 0.12s ease;
-}
-
-.plus-menu-item svg {
-  color: var(--accent);
-  flex: 0 0 auto;
-}
-
-.plus-menu-item:hover:not(:disabled) {
-  background: var(--surface-subtle);
-}
-
 .composer textarea {
   width: 100%;
   min-height: 24px;
   max-height: 144px;
   resize: none;
-  padding: 5px 2px;
+  padding: 5px 0;
   color: var(--ink);
   border: 0;
   outline: 0;
