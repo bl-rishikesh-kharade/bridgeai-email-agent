@@ -28,6 +28,7 @@ class Settings(BaseSettings):
     # Groq (Ultra-fast, proactive human-like responses)
     groq_api_key: str | None = None
     groq_model: str = Field(default="qwen/qwen3.8-27b", min_length=1, max_length=100)
+    groq_fallback_model: str = Field(default="openai/gpt-oss-120b", min_length=1, max_length=100)
 
     # Gemini (Fallback & embedding engine)
     gemini_api_key: str | None = None
