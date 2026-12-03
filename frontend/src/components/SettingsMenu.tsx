@@ -10,6 +10,7 @@ interface SettingsMenuProps {
   busy?: boolean;
   switchingAccount?: boolean;
   onSwitchAccount?: () => void;
+  placement?: "top" | "bottom";
 }
 
 const THEME_OPTIONS: Array<{ value: ThemeMode; label: string; icon: "system" | "light" | "dark" }> = [
@@ -26,6 +27,7 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({
   busy = false,
   switchingAccount = false,
   onSwitchAccount,
+  placement = "bottom",
 }) => {
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -68,7 +70,11 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({
       </button>
 
       {open && (
-        <div className="settings-popover" role="dialog" aria-label="Settings">
+        <div
+          className={`settings-popover ${placement === "top" ? "place-top" : "place-bottom"}`}
+          role="dialog"
+          aria-label="Settings"
+        >
           <div className="settings-section">
             <div className="settings-section-header">
               <span>Appearance</span>

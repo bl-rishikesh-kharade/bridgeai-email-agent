@@ -1,25 +1,38 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  AlertTriangle,
-  ArrowUpRight,
   LoaderCircle,
   Mail,
+  PanelLeft,
   RefreshCw,
-  Send,
   ShieldCheck,
   Sparkles,
+  SquarePen,
 } from "lucide-react";
 import Markdown from "react-markdown";
 
-import type { AuthStatus, ChatEmailOption, ChatResponse, Message, ThemeMode } from "./types";
-import { Navbar } from "./components/Navbar";
+import type {
+  AuthStatus,
+  ChatEmailOption,
+  ChatResponse,
+  ChatThread,
+  Message,
+  QuickPromptItem,
+  ThemeMode,
+} from "./types";
+import { Sidebar } from "./components/Sidebar";
 import { SettingsMenu } from "./components/SettingsMenu";
 import { EmailCard } from "./components/EmailCard";
 import { EmailActionToolbar } from "./components/EmailActionToolbar";
 import { ChatComposer } from "./components/ChatComposer";
 
-const SESSION_STORAGE_KEY = "bridgeai_active_chat";
 const THEME_STORAGE_KEY = "bridgeai_theme";
+const ACTIVE_THREAD_SESSION_KEY = "bridgeai_active_thread_id";
+const MAX_STORED_THREADS = 30;
+
+function threadsStorageKey(email?: string | null): string {
+  const safeEmail = (email || "default").trim().toLowerCase();
+  return `bridgeai_chats_v1:${safeEmail}`;
+}
 
 function loadThemeMode(): ThemeMode {
   try {
@@ -30,7 +43,7 @@ function loadThemeMode(): ThemeMode {
   } catch {
     // Ignore storage access errors
   }
-  return "system";
+  return "light";
 }
 
 function getSystemPrefersDark(): boolean {
@@ -45,29 +58,52 @@ function createId(): string {
   return `msg-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function loadSessionMessages(): Message[] {
-  try {
-    const raw = sessionStorage.getItem(SESSION_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) {
-      return parsed.map((m) => ({
-        ...m,
-        time: new Date(m.time),
-      }));
-    }
-  } catch {
-    // Ignore parsing errors
-  }
-  return [];
+function hydrateMessages(rawMessages: unknown): Message[] {
+  if (!Array.isArray(rawMessages)) return [];
+  return rawMessages.map((m) => ({
+    ...(m as Message),
+    time: new Date((m as { time: string }).time || Date.now()),
+  }));
 }
 
-const STARTER_PROMPTS: Array<{
-  label: string;
-  prompt: string;
-  filterId?: "important_unread";
-  icon: "important" | "unread" | "spam" | "sent";
-}> = [
+function loadStoredThreads(email?: string | null): ChatThread[] {
+  try {
+    const raw = localStorage.getItem(threadsStorageKey(email));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .map((t) => ({
+        id: String(t.id || createId()),
+        title: String(t.title || "New chat"),
+        updatedAt: String(t.updatedAt || new Date().toISOString()),
+        messages: hydrateMessages(t.messages),
+      }))
+      .filter((t) => t.messages.length > 0)
+      .slice(0, MAX_STORED_THREADS);
+  } catch {
+    return [];
+  }
+}
+
+function saveStoredThreads(email: string | null | undefined, threads: ChatThread[]): void {
+  try {
+    localStorage.setItem(
+      threadsStorageKey(email),
+      JSON.stringify(threads.slice(0, MAX_STORED_THREADS))
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function deriveThreadTitle(messages: Message[]): string {
+  const firstUser = messages.find((m) => m.role === "user");
+  const raw = (firstUser?.text || "New chat").replace(/\s+/g, " ").trim();
+  return raw.length > 48 ? `${raw.slice(0, 48).trim()}…` : raw || "New chat";
+}
+
+const QUICK_PROMPTS: QuickPromptItem[] = [
   {
     label: "Unread important",
     prompt: "Show my unread important emails",
@@ -98,14 +134,21 @@ function App() {
   const [switchingAccount, setSwitchingAccount] = useState(false);
   const [authError, setAuthError] = useState("");
 
-  const [messages, setMessages] = useState<Message[]>(loadSessionMessages);
+  const [threads, setThreads] = useState<ChatThread[]>([]);
+  const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
+  const [messages, setMessages] = useState<Message[]>([]);
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [loadingText, setLoadingText] = useState("Thinking…");
   const [error, setError] = useState("");
+
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+
   const [selectedEmailIds, setSelectedEmailIds] = useState<Set<string>>(new Set());
   const [markedReadIds, setMarkedReadIds] = useState<Set<string>>(new Set());
   const [markingRead, setMarkingRead] = useState(false);
+
   const [themeMode, setThemeMode] = useState<ThemeMode>(loadThemeMode);
   const [systemDark, setSystemDark] = useState<boolean>(getSystemPrefersDark);
 
@@ -145,6 +188,29 @@ function App() {
     void checkAuth();
   }, []);
 
+  // Load saved threads for connected Gmail account & restore active thread on Ctrl+R
+  useEffect(() => {
+    if (!auth?.connected) return;
+    const stored = loadStoredThreads(auth.email);
+    setThreads(stored);
+
+    try {
+      const savedActiveId = sessionStorage.getItem(ACTIVE_THREAD_SESSION_KEY);
+      if (savedActiveId) {
+        const found = stored.find((t) => t.id === savedActiveId);
+        if (found) {
+          setActiveThreadId(found.id);
+          setMessages(found.messages);
+          return;
+        }
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    setActiveThreadId(null);
+    setMessages([]);
+  }, [auth?.connected, auth?.email]);
+
   useEffect(() => {
     if (!auth?.connected) return;
     const timer = window.setTimeout(() => {
@@ -153,18 +219,18 @@ function App() {
     return () => window.clearTimeout(timer);
   }, [auth?.connected]);
 
-  // Sync messages to browser sessionStorage so Ctrl+R preserves the active chat
+  // Persist active thread ID in sessionStorage for page reload continuity
   useEffect(() => {
     try {
-      if (messages.length > 0) {
-        sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(messages));
+      if (activeThreadId) {
+        sessionStorage.setItem(ACTIVE_THREAD_SESSION_KEY, activeThreadId);
       } else {
-        sessionStorage.removeItem(SESSION_STORAGE_KEY);
+        sessionStorage.removeItem(ACTIVE_THREAD_SESSION_KEY);
       }
     } catch {
-      // Ignore quota errors
+      // Ignore
     }
-  }, [messages]);
+  }, [activeThreadId]);
 
   // Smoothly scroll internal chat container when messages update
   useEffect(() => {
@@ -175,16 +241,60 @@ function App() {
     }
   }, [messages, busy]);
 
+  function commitMessagesToThreads(nextMessages: Message[], targetThreadId: string | null): string | null {
+    if (!auth?.connected || nextMessages.length === 0) return targetThreadId;
+    const resolvedId = targetThreadId || createId();
+    const nowIso = new Date().toISOString();
+
+    setThreads((prev) => {
+      const existing = prev.find((t) => t.id === resolvedId);
+      const updatedThread: ChatThread = {
+        id: resolvedId,
+        title: existing?.title || deriveThreadTitle(nextMessages),
+        updatedAt: nowIso,
+        messages: nextMessages,
+      };
+      const rest = prev.filter((t) => t.id !== resolvedId);
+      const nextThreads = [updatedThread, ...rest].slice(0, MAX_STORED_THREADS);
+      saveStoredThreads(auth.email, nextThreads);
+      return nextThreads;
+    });
+
+    if (!targetThreadId) {
+      setActiveThreadId(resolvedId);
+    }
+    return resolvedId;
+  }
+
   function handleResetChat() {
+    setActiveThreadId(null);
     setMessages([]);
     setDraft("");
     setError("");
     setSelectedEmailIds(new Set());
     setMarkedReadIds(new Set());
-    try {
-      sessionStorage.removeItem(SESSION_STORAGE_KEY);
-    } catch {
-      // Ignore
+  }
+
+  function handleSelectThread(threadId: string) {
+    if (busy) return;
+    const found = threads.find((t) => t.id === threadId);
+    if (!found) return;
+    setActiveThreadId(found.id);
+    setMessages(found.messages);
+    setDraft("");
+    setError("");
+    setSelectedEmailIds(new Set());
+    setMarkedReadIds(new Set());
+  }
+
+  function handleDeleteThread(threadId: string) {
+    setThreads((prev) => {
+      const next = prev.filter((t) => t.id !== threadId);
+      saveStoredThreads(auth?.email, next);
+      return next;
+    });
+    if (activeThreadId === threadId) {
+      handleResetChat();
     }
   }
 
@@ -230,7 +340,9 @@ function App() {
       const response = await fetch("/auth/disconnect", { method: "POST" });
       const data = (await response.json().catch(() => ({}))) as AuthStatus;
       if (!response.ok) throw new Error(data.detail || "The Google account could not be disconnected.");
+      setActiveThreadId(null);
       setMessages([]);
+      setThreads([]);
       setDraft("");
       setAuthError("");
       setSelectedEmailIds(new Set());
@@ -333,15 +445,16 @@ function App() {
       .find((m) => m.role === "assistant" && m.referencedEmailIds && m.referencedEmailIds.length > 0);
     const contextEmailIds = latestWithIds?.referencedEmailIds || [];
 
-    setMessages((current) => [
-      ...current,
-      {
-        id: createId(),
-        role: "user",
-        text: clean,
-        time: new Date(),
-      },
-    ]);
+    const userMsg: Message = {
+      id: createId(),
+      role: "user",
+      text: clean,
+      time: new Date(),
+    };
+    const withUser = [...messages, userMsg];
+    setMessages(withUser);
+    const threadIdForTurn = commitMessagesToThreads(withUser, activeThreadId);
+
     setDraft("");
     setBusy(true);
 
@@ -380,18 +493,18 @@ function App() {
         return;
       }
 
-      setMessages((current) => [
-        ...current,
-        {
-          id: createId(),
-          role: "assistant",
-          text: data.response || "I couldn't complete that request.",
-          time: new Date(),
-          emailOptions: data.email_options,
-          suggestedChoices: data.suggested_choices,
-          referencedEmailIds: data.referenced_email_ids,
-        },
-      ]);
+      const assistantMsg: Message = {
+        id: createId(),
+        role: "assistant",
+        text: data.response || "I couldn't complete that request.",
+        time: new Date(),
+        emailOptions: data.email_options,
+        suggestedChoices: data.suggested_choices,
+        referencedEmailIds: data.referenced_email_ids,
+      };
+      const nextMsgs = [...withUser, assistantMsg];
+      setMessages(nextMsgs);
+      commitMessagesToThreads(nextMsgs, threadIdForTurn);
     } catch (caught) {
       clearTimeout(timeoutId);
       const isTimeout = caught instanceof Error && caught.name === "AbortError";
@@ -401,21 +514,21 @@ function App() {
         ? caught.message
         : "The request could not be completed.";
       setError(message);
-      setMessages((current) => [
-        ...current,
-        {
-          id: createId(),
-          role: "assistant",
-          text: isTimeout
-            ? filterId === "important_unread"
-              ? "The request timed out while fetching from Gmail. Please tap **Unread important** to retry."
-              : "The request timed out waiting for the AI response. Please try again."
-            : message.includes("504")
-            ? "The server timed out while processing your request. Please try again."
-            : "I couldn't complete that request right now. Please try again.",
-          time: new Date(),
-        },
-      ]);
+      const fallbackMsg: Message = {
+        id: createId(),
+        role: "assistant",
+        text: isTimeout
+          ? filterId === "important_unread"
+            ? "The request timed out while fetching from Gmail. Please tap **Unread important** to retry."
+            : "The request timed out waiting for the AI response. Please try again."
+          : message.includes("504")
+          ? "The server timed out while processing your request. Please try again."
+          : "I couldn't complete that request right now. Please try again.",
+        time: new Date(),
+      };
+      const nextMsgs = [...withUser, fallbackMsg];
+      setMessages(nextMsgs);
+      commitMessagesToThreads(nextMsgs, threadIdForTurn);
     } finally {
       clearTimeout(timeoutId);
       setBusy(false);
@@ -438,7 +551,7 @@ function App() {
   if (!auth?.connected) {
     return (
       <div className="auth-screen">
-        <header className="topbar auth-topbar">
+        <header className="auth-topbar">
           <a className="brand" href="/" aria-label="BridgeAI Email Agent home">
             <span className="brand-mark">
               <Mail size={18} />
@@ -453,6 +566,7 @@ function App() {
               themeMode={themeMode}
               resolvedTheme={resolvedTheme}
               onChangeTheme={setThemeMode}
+              placement="bottom"
             />
           </div>
         </header>
@@ -498,180 +612,215 @@ function App() {
     );
   }
 
-  // Connected Chat Workspace (Minimalist Full-Viewport Flex Layout)
+  const statusLabel = busy ? loadingText : "Idle";
+
+  // Connected Chat Workspace (Two-column ChatGPT-style Sidebar + Clean Canvas)
   return (
-    <div className="app-shell">
-      <Navbar
+    <div className="app-layout">
+      <Sidebar
+        open={sidebarOpen}
+        mobileOpen={mobileSidebarOpen}
         email={auth.email}
         busy={busy}
         switchingAccount={switchingAccount}
-        hasMessages={messages.length > 0}
+        threads={threads}
+        activeThreadId={activeThreadId}
         themeMode={themeMode}
         resolvedTheme={resolvedTheme}
+        onToggleDesktop={() => setSidebarOpen((prev) => !prev)}
+        onCloseMobile={() => setMobileSidebarOpen(false)}
+        onNewChat={handleResetChat}
+        onSelectThread={handleSelectThread}
+        onDeleteThread={handleDeleteThread}
         onChangeTheme={setThemeMode}
         onSwitchAccount={() => void switchGoogleAccount()}
-        onResetChat={handleResetChat}
       />
 
-      <main className="workspace-shell">
-        <section
-          className={`chat-stage ${messages.length === 0 ? "is-empty" : "has-messages"}`}
-          aria-label="Email Agent conversation"
-        >
-          {messages.length === 0 ? (
+      <div className="main-panel">
+        <div className={`canvas-top-controls ${sidebarOpen ? "sidebar-expanded" : ""}`}>
+          <button
+            type="button"
+            className="canvas-icon-btn mobile-menu-btn"
+            onClick={() => setMobileSidebarOpen(true)}
+            title="Open sidebar"
+            aria-label="Open sidebar"
+          >
+            <PanelLeft size={18} />
+          </button>
+
+          {!sidebarOpen && (
             <>
-              <div className="empty-state">
-                <div className="empty-hero">
-                  <h1>Everything at one place.</h1>
-                  <p>Ask BridgeAI across Inbox, Spam, Sent, and instant summaries.</p>
-                </div>
-
-                <ChatComposer
-                  draft={draft}
-                  busy={busy}
-                  error={error}
-                  centered
-                  onDraftChange={setDraft}
-                  onSubmitMessage={(text, filterId) => void submitMessage(text, filterId)}
-                />
-
-                <div className="starter-grid">
-                  {STARTER_PROMPTS.map((item) => (
-                    <button
-                      key={item.label}
-                      type="button"
-                      className="starter-pill"
-                      disabled={busy}
-                      onClick={() => void submitMessage(item.prompt, item.filterId)}
-                    >
-                      {item.icon === "important" && <Sparkles size={13} />}
-                      {item.icon === "unread" && <Mail size={13} />}
-                      {item.icon === "spam" && <AlertTriangle size={13} />}
-                      {item.icon === "sent" && <Send size={13} />}
-                      <span>{item.label}</span>
-                      <ArrowUpRight size={12} className="starter-arrow" />
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="empty-footer">
-                <ShieldCheck size={12} />
-                <span>Lightweight summary index only · Raw emails stay in Gmail</span>
-              </div>
+              <button
+                type="button"
+                className="canvas-icon-btn desktop-reopen-btn"
+                onClick={() => setSidebarOpen(true)}
+                title="Open sidebar"
+                aria-label="Open sidebar"
+              >
+                <PanelLeft size={18} />
+              </button>
+              <button
+                type="button"
+                className="canvas-icon-btn desktop-reopen-btn"
+                disabled={busy}
+                onClick={handleResetChat}
+                title="New chat"
+                aria-label="New chat"
+              >
+                <SquarePen size={17} />
+              </button>
             </>
-          ) : (
-            <>
-              <div className="chat-body" ref={chatBodyRef}>
-                <div className="message-list">
-                  {messages.map((message, idx) => (
-                    <article className={`message-row ${message.role}`} key={message.id}>
-                      {message.role === "assistant" && (
+          )}
+        </div>
+
+        <main className="workspace-shell">
+          <section
+            className={`chat-stage ${messages.length === 0 ? "is-empty" : "has-messages"}`}
+            aria-label="Email Agent conversation"
+          >
+            {messages.length === 0 ? (
+              <>
+                <div className="empty-state">
+                  <div className="empty-hero">
+                    <h1>What&apos;s on the agenda today?</h1>
+                  </div>
+
+                  <div className="empty-bot-banner" role="note">
+                    <strong>BridgeAI:</strong> Hello! Tap the <strong>+</strong> button or ask me anything about your emails.
+                  </div>
+
+                  <ChatComposer
+                    draft={draft}
+                    busy={busy}
+                    error={error}
+                    statusLabel={statusLabel}
+                    quickPrompts={QUICK_PROMPTS}
+                    centered
+                    onDraftChange={setDraft}
+                    onSubmitMessage={(text, filterId) => void submitMessage(text, filterId)}
+                  />
+                </div>
+
+                <div className="empty-footer">
+                  <ShieldCheck size={12} />
+                  <span>Lightweight summary index only · Raw emails stay in Gmail</span>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="chat-body" ref={chatBodyRef}>
+                  <div className="message-list">
+                    {messages.map((message, idx) => (
+                      <article className={`message-row ${message.role}`} key={message.id}>
+                        {message.role === "assistant" && (
+                          <div className="message-avatar" aria-hidden="true">
+                            <Sparkles size={14} />
+                          </div>
+                        )}
+                        <div className="message-content">
+                          <div className={`message-bubble ${message.role}`}>
+                            {message.role === "assistant" ? (
+                              <div className="markdown-content">
+                                <Markdown>{message.text}</Markdown>
+                              </div>
+                            ) : (
+                              message.text
+                            )}
+                          </div>
+
+                          {message.role === "assistant" &&
+                            idx === messages.length - 1 &&
+                            message.suggestedChoices &&
+                            message.suggestedChoices.length > 0 && (
+                              <div className="choice-pills" role="group" aria-label="Suggested follow-up choices">
+                                {message.suggestedChoices.map((choice) => (
+                                  <button
+                                    key={`${message.id}-${choice.label}`}
+                                    type="button"
+                                    className="choice-pill"
+                                    disabled={busy}
+                                    onClick={() => void submitMessage(choice.prompt)}
+                                  >
+                                    <span>{choice.label}</span>
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+
+                          {message.emailOptions && message.emailOptions.length > 0 && (
+                            <div className="email-options-container">
+                              <EmailActionToolbar
+                                options={message.emailOptions}
+                                selectedEmailIds={selectedEmailIds}
+                                markedReadIds={markedReadIds}
+                                markingRead={markingRead}
+                                onToggleSelectAll={() => toggleSelectAll(message.emailOptions!)}
+                                onMarkSelectedAsRead={() => {
+                                  const idsToMark = message
+                                    .emailOptions!.filter(
+                                      (e) => selectedEmailIds.has(e.id) && !markedReadIds.has(e.id)
+                                    )
+                                    .map((e) => e.id);
+                                  void handleMarkSelectedAsRead(idsToMark);
+                                }}
+                              />
+
+                              <div className="email-options">
+                                {message.emailOptions.map((email) => (
+                                  <EmailCard
+                                    key={email.id}
+                                    email={email}
+                                    isSelected={selectedEmailIds.has(email.id)}
+                                    isMarkedRead={markedReadIds.has(email.id)}
+                                    onToggleSelect={toggleSelectEmail}
+                                  />
+                                ))}
+                              </div>
+                            </div>
+                          )}
+
+                          <time className="message-time" dateTime={message.time.toISOString()}>
+                            {message.time.toLocaleTimeString([], {
+                              hour: "numeric",
+                              minute: "2-digit",
+                            })}
+                          </time>
+                        </div>
+                      </article>
+                    ))}
+
+                    {busy && (
+                      <div className="message-row assistant" aria-live="polite">
                         <div className="message-avatar" aria-hidden="true">
                           <Sparkles size={14} />
                         </div>
-                      )}
-                      <div className="message-content">
-                        <div className={`message-bubble ${message.role}`}>
-                          {message.role === "assistant" ? (
-                            <div className="markdown-content">
-                              <Markdown>{message.text}</Markdown>
-                            </div>
-                          ) : (
-                            message.text
-                          )}
-                        </div>
-
-                        {message.role === "assistant" &&
-                          idx === messages.length - 1 &&
-                          message.suggestedChoices &&
-                          message.suggestedChoices.length > 0 && (
-                            <div className="choice-pills" role="group" aria-label="Suggested follow-up choices">
-                              {message.suggestedChoices.map((choice) => (
-                                <button
-                                  key={`${message.id}-${choice.label}`}
-                                  type="button"
-                                  className="choice-pill"
-                                  disabled={busy}
-                                  onClick={() => void submitMessage(choice.prompt)}
-                                >
-                                  <span>{choice.label}</span>
-                                </button>
-                              ))}
-                            </div>
-                          )}
-
-                        {message.emailOptions && message.emailOptions.length > 0 && (
-                          <div className="email-options-container">
-                            <EmailActionToolbar
-                              options={message.emailOptions}
-                              selectedEmailIds={selectedEmailIds}
-                              markedReadIds={markedReadIds}
-                              markingRead={markingRead}
-                              onToggleSelectAll={() => toggleSelectAll(message.emailOptions!)}
-                              onMarkSelectedAsRead={() => {
-                                const idsToMark = message
-                                  .emailOptions!.filter(
-                                    (e) => selectedEmailIds.has(e.id) && !markedReadIds.has(e.id)
-                                  )
-                                  .map((e) => e.id);
-                                void handleMarkSelectedAsRead(idsToMark);
-                              }}
-                            />
-
-                            <div className="email-options">
-                              {message.emailOptions.map((email) => (
-                                <EmailCard
-                                  key={email.id}
-                                  email={email}
-                                  isSelected={selectedEmailIds.has(email.id)}
-                                  isMarkedRead={markedReadIds.has(email.id)}
-                                  onToggleSelect={toggleSelectEmail}
-                                />
-                              ))}
-                            </div>
+                        <div className="message-content">
+                          <div className="message-bubble assistant loading-bubble">
+                            <LoaderCircle size={15} className="spin" />
+                            <span>{loadingText}</span>
                           </div>
-                        )}
-
-                        <time className="message-time" dateTime={message.time.toISOString()}>
-                          {message.time.toLocaleTimeString([], {
-                            hour: "numeric",
-                            minute: "2-digit",
-                          })}
-                        </time>
-                      </div>
-                    </article>
-                  ))}
-
-                  {busy && (
-                    <div className="message-row assistant" aria-live="polite">
-                      <div className="message-avatar" aria-hidden="true">
-                        <Sparkles size={14} />
-                      </div>
-                      <div className="message-content">
-                        <div className="message-bubble assistant loading-bubble">
-                          <LoaderCircle size={15} className="spin" />
-                          <span>{loadingText}</span>
                         </div>
                       </div>
-                    </div>
-                  )}
+                    )}
+                  </div>
                 </div>
-              </div>
 
-              <div className="composer-dock-wrap">
-                <ChatComposer
-                  draft={draft}
-                  busy={busy}
-                  error={error}
-                  onDraftChange={setDraft}
-                  onSubmitMessage={(text, filterId) => void submitMessage(text, filterId)}
-                />
-              </div>
-            </>
-          )}
-        </section>
-      </main>
+                <div className="composer-dock-wrap">
+                  <ChatComposer
+                    draft={draft}
+                    busy={busy}
+                    error={error}
+                    statusLabel={statusLabel}
+                    quickPrompts={QUICK_PROMPTS}
+                    onDraftChange={setDraft}
+                    onSubmitMessage={(text, filterId) => void submitMessage(text, filterId)}
+                  />
+                </div>
+              </>
+            )}
+          </section>
+        </main>
+      </div>
     </div>
   );
 }
