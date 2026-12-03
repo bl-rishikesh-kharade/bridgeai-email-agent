@@ -1,5 +1,5 @@
 import React from "react";
-import { LoaderCircle } from "lucide-react";
+import { CheckCheck, LoaderCircle } from "lucide-react";
 import type { ChatEmailOption } from "../types";
 
 interface EmailActionToolbarProps {
@@ -37,7 +37,11 @@ export const EmailActionToolbar: React.FC<EmailActionToolbarProps> = ({
           onChange={onToggleSelectAll}
           aria-label="Select all emails"
         />
-        <span>Select all ({unreadOptions.length})</span>
+        <span className="tabular-nums">
+          {selectedCount > 0
+            ? `${selectedCount} of ${unreadOptions.length} selected`
+            : `Select all (${unreadOptions.length})`}
+        </span>
       </label>
 
       <button
@@ -52,7 +56,12 @@ export const EmailActionToolbar: React.FC<EmailActionToolbarProps> = ({
             <span>Marking…</span>
           </>
         ) : (
-          <span>Mark as read ({selectedCount})</span>
+          <>
+            <CheckCheck size={13} />
+            <span className="tabular-nums">
+              Mark as read{selectedCount > 0 ? ` (${selectedCount})` : ""}
+            </span>
+          </>
         )}
       </button>
     </div>

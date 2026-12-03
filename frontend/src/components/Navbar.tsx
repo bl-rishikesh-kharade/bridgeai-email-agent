@@ -1,6 +1,6 @@
 import React from "react";
-import { Mail, Plus } from "lucide-react";
-import type { ThemeMode } from "../types";
+import { Mail, Plus, RefreshCw } from "lucide-react";
+import type { SyncStatus, ThemeMode } from "../types";
 import { SettingsMenu } from "./SettingsMenu";
 
 interface NavbarProps {
@@ -10,7 +10,11 @@ interface NavbarProps {
   hasMessages: boolean;
   themeMode: ThemeMode;
   resolvedTheme: "light" | "dark";
+  syncStatus: SyncStatus | null;
+  syncing: boolean;
   onChangeTheme: (mode: ThemeMode) => void;
+  onSyncNow: () => void;
+  onClearMemory: () => Promise<boolean>;
   onSwitchAccount: () => void;
   onResetChat: () => void;
 }
@@ -22,7 +26,11 @@ export const Navbar: React.FC<NavbarProps> = ({
   hasMessages,
   themeMode,
   resolvedTheme,
+  syncStatus,
+  syncing,
   onChangeTheme,
+  onSyncNow,
+  onClearMemory,
   onSwitchAccount,
   onResetChat,
 }) => {
@@ -35,7 +43,7 @@ export const Navbar: React.FC<NavbarProps> = ({
         aria-label="BridgeAI Email Agent home - start new chat"
       >
         <span className="brand-mark">
-          <Mail size={18} />
+          <Mail size={16} strokeWidth={2.2} />
         </span>
         <span className="brand-text">
           <strong>BridgeAI</strong>
@@ -45,11 +53,27 @@ export const Navbar: React.FC<NavbarProps> = ({
 
       <div className="topbar-right">
         {email && (
-          <span className="connected-account" title={`Connected to ${email}`}>
-            <span className="status-dot" aria-hidden="true" />
+          <button
+            type="button"
+            className="connected-account"
+            onClick={onSyncNow}
+            disabled={syncing}
+            title={
+              syncStatus
+                ? `Connected to ${email} · ${syncStatus.indexed_count} emails indexed (click to sync)`
+                : `Connected to ${email} (click to sync)`
+            }
+          >
+            <span className={`status-dot ${syncing ? "is-syncing" : ""}`} aria-hidden="true" />
             <span className="connected-email-text">{email}</span>
-          </span>
+            {syncing ? (
+              <RefreshCw size={11} className="spin sync-chip-icon" aria-hidden="true" />
+            ) : syncStatus && syncStatus.indexed_count > 0 ? (
+              <span className="sync-count-badge tabular-nums">{syncStatus.indexed_count}</span>
+            ) : null}
+          </button>
         )}
+
         <button
           className="nav-action-button new-chat-button"
           type="button"
@@ -69,6 +93,10 @@ export const Navbar: React.FC<NavbarProps> = ({
           email={email}
           busy={busy}
           switchingAccount={switchingAccount}
+          syncStatus={syncStatus}
+          syncing={syncing}
+          onSyncNow={onSyncNow}
+          onClearMemory={onClearMemory}
           onSwitchAccount={onSwitchAccount}
           placement="bottom"
         />

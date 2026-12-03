@@ -5,6 +5,12 @@ export type AuthStatus = {
   redirect?: string;
 };
 
+export type SyncStatus = {
+  indexed_count: number;
+  backfill_completed: boolean;
+  last_synced_at: string | null;
+};
+
 export type ChatEmailOption = {
   id: string;
   gmail_url?: string | null;
@@ -16,6 +22,9 @@ export type ChatEmailOption = {
   received_at?: string | null;
   summary?: string | null;
   priority?: "Critical" | "High" | "Medium" | "Low" | null;
+  requires_action?: boolean | null;
+  requires_attention?: boolean | null;
+  action_items?: string[];
 };
 
 export type SuggestedChoice = {

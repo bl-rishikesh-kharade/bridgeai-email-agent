@@ -1,5 +1,5 @@
 import React from "react";
-import { Check, ExternalLink, Video } from "lucide-react";
+import { Check, CheckCircle2, ExternalLink, Video } from "lucide-react";
 import type { ChatEmailOption } from "../types";
 
 interface EmailCardProps {
@@ -7,6 +7,26 @@ interface EmailCardProps {
   isSelected: boolean;
   isMarkedRead: boolean;
   onToggleSelect: (id: string) => void;
+}
+
+function parseSender(rawSender: string): {
+  displayName: string;
+  address: string;
+  initials: string;
+} {
+  const trimmed = (rawSender || "Unknown").trim();
+  const angleMatch = trimmed.match(/^"?([^"<]+?)"?\s*<([^>]+)>$/);
+  const displayName = angleMatch ? angleMatch[1].trim() : trimmed;
+  const address = angleMatch ? angleMatch[2].trim() : "";
+
+  const baseForInitials = displayName.replace(/[@._+-]+/g, " ").trim();
+  const words = baseForInitials.split(/\s+/).filter(Boolean);
+  const initials =
+    words.length >= 2
+      ? `${words[0][0]}${words[1][0]}`.toUpperCase()
+      : (baseForInitials[0] || "M").toUpperCase();
+
+  return { displayName, address, initials };
 }
 
 function renderLinkifiedText(text: string) {
@@ -33,10 +53,17 @@ function renderLinkifiedText(text: string) {
 function formatReceivedDate(dateStr?: string | null): string {
   if (!dateStr) return "";
   try {
-    return new Date(dateStr).toLocaleString([], {
-      dateStyle: "short",
-      timeStyle: "short",
-    });
+    const date = new Date(dateStr);
+    if (Number.isNaN(date.getTime())) return "";
+    const now = new Date();
+    const sameDay = date.toDateString() === now.toDateString();
+    const yesterday = new Date(now);
+    yesterday.setDate(now.getDate() - 1);
+    const timePart = date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+
+    if (sameDay) return `Today, ${timePart}`;
+    if (date.toDateString() === yesterday.toDateString()) return `Yesterday, ${timePart}`;
+    return date.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
   } catch {
     return "";
   }
@@ -49,51 +76,71 @@ export const EmailCard: React.FC<EmailCardProps> = ({
   onToggleSelect,
 }) => {
   const formattedDate = formatReceivedDate(email.received_at);
+  const { displayName, address, initials } = parseSender(email.sender);
+  const priorityClass = email.priority ? `priority-${email.priority.toLowerCase()}` : "";
+  const actionItems = (email.action_items || []).slice(0, 2);
 
   return (
     <div
-      className={`email-option ${isMarkedRead ? "is-read-marked" : ""} ${
+      className={`email-option ${priorityClass} ${isMarkedRead ? "is-read-marked" : ""} ${
         isSelected && !isMarkedRead ? "is-selected" : ""
       }`}
     >
-      <div className="email-option-left">
-        {isMarkedRead ? (
-          <span className="marked-read-badge" title="Marked as read">
-            <Check size={11} /> Read
+      <div className="email-option-header">
+        <div className="email-option-sender-group">
+          <div className="email-option-left">
+            {isMarkedRead ? (
+              <span className="marked-read-badge" title="Marked as read">
+                <Check size={11} /> Read
+              </span>
+            ) : (
+              <input
+                type="checkbox"
+                className="custom-checkbox"
+                checked={isSelected}
+                onChange={() => onToggleSelect(email.id)}
+                aria-label={`Select ${email.subject}`}
+              />
+            )}
+          </div>
+
+          <span className="sender-avatar" aria-hidden="true">
+            {initials}
           </span>
-        ) : (
-          <input
-            type="checkbox"
-            className="custom-checkbox"
-            checked={isSelected}
-            onChange={() => onToggleSelect(email.id)}
-            aria-label={`Select ${email.subject}`}
-          />
-        )}
+
+          <div className="sender-identity">
+            <span className="sender-name">{displayName}</span>
+            {address && <span className="sender-address">{address}</span>}
+          </div>
+        </div>
+
+        <div className="email-option-header-right">
+          {email.priority && (
+            <span className={`priority-badge ${priorityClass}`}>{email.priority}</span>
+          )}
+          {formattedDate && <span className="email-option-date tabular-nums">{formattedDate}</span>}
+        </div>
       </div>
 
-      <div className="email-option-copy">
-        <div className="email-option-title-row">
-          {email.priority && (
-            <span className={`priority-badge priority-${email.priority.toLowerCase()}`}>
-              {email.priority}
-            </span>
-          )}
-          <strong>{email.subject}</strong>
-        </div>
-        <span className="email-option-meta">
-          {email.sender}
-          {formattedDate ? ` · ${formattedDate}` : ""}
-        </span>
+      <div className="email-option-body">
+        <strong className="email-option-subject">{email.subject}</strong>
         {email.summary && (
-          <div className="email-option-summary">
-            {renderLinkifiedText(email.summary)}
+          <div className="email-option-summary">{renderLinkifiedText(email.summary)}</div>
+        )}
+        {actionItems.length > 0 && (
+          <div className="email-action-items">
+            {actionItems.map((item, idx) => (
+              <span key={idx} className="email-action-tag">
+                <CheckCircle2 size={11} />
+                <span>{item}</span>
+              </span>
+            ))}
           </div>
         )}
       </div>
 
       {(email.meeting_url || email.gmail_url) && (
-        <div className="email-option-actions-right">
+        <div className="email-option-footer">
           {email.meeting_url && (
             <a
               href={email.meeting_url}
@@ -103,7 +150,7 @@ export const EmailCard: React.FC<EmailCardProps> = ({
               title="Join video conference call"
             >
               <Video size={13} />
-              <span>Join</span>
+              <span>Join meeting</span>
             </a>
           )}
           {email.gmail_url && (
@@ -114,7 +161,7 @@ export const EmailCard: React.FC<EmailCardProps> = ({
               className="email-action-link email-view-link"
               title="Open in Gmail"
             >
-              <span>Gmail</span>
+              <span>Open in Gmail</span>
               <ExternalLink size={12} />
             </a>
           )}

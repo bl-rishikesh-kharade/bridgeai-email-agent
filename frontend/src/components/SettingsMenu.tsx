@@ -1,6 +1,16 @@
 import React, { useEffect, useRef, useState } from "react";
-import { LoaderCircle, LogOut, Monitor, Moon, Settings, Sun } from "lucide-react";
-import type { ThemeMode } from "../types";
+import {
+  Check,
+  Eraser,
+  LoaderCircle,
+  LogOut,
+  Monitor,
+  Moon,
+  RefreshCw,
+  Settings,
+  Sun,
+} from "lucide-react";
+import type { SyncStatus, ThemeMode } from "../types";
 
 interface SettingsMenuProps {
   themeMode: ThemeMode;
@@ -9,6 +19,10 @@ interface SettingsMenuProps {
   email?: string | null;
   busy?: boolean;
   switchingAccount?: boolean;
+  syncStatus?: SyncStatus | null;
+  syncing?: boolean;
+  onSyncNow?: () => void;
+  onClearMemory?: () => Promise<boolean>;
   onSwitchAccount?: () => void;
   placement?: "top" | "bottom";
 }
@@ -26,10 +40,16 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({
   email,
   busy = false,
   switchingAccount = false,
+  syncStatus,
+  syncing = false,
+  onSyncNow,
+  onClearMemory,
   onSwitchAccount,
   placement = "bottom",
 }) => {
   const [open, setOpen] = useState(false);
+  const [clearingMemory, setClearingMemory] = useState(false);
+  const [memoryCleared, setMemoryCleared] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -54,6 +74,17 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({
       document.removeEventListener("keydown", handleKeyDown);
     };
   }, [open]);
+
+  async function handleClearMemoryClick() {
+    if (!onClearMemory || clearingMemory) return;
+    setClearingMemory(true);
+    const ok = await onClearMemory();
+    setClearingMemory(false);
+    if (ok) {
+      setMemoryCleared(true);
+      window.setTimeout(() => setMemoryCleared(false), 2200);
+    }
+  }
 
   return (
     <div className="settings-menu-wrap" ref={containerRef}>
@@ -109,10 +140,54 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({
             </div>
           </div>
 
+          {onSyncNow && (
+            <div className="settings-section settings-divider">
+              <div className="settings-section-header">
+                <span>Inbox Index</span>
+                <span className="settings-hint tabular-nums">
+                  {syncStatus ? `${syncStatus.indexed_count} indexed` : "Local summary"}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="settings-action-button"
+                disabled={busy || syncing}
+                onClick={onSyncNow}
+              >
+                {syncing ? <LoaderCircle size={14} className="spin" /> : <RefreshCw size={14} />}
+                <span>{syncing ? "Syncing inbox…" : "Sync inbox now"}</span>
+              </button>
+              {onClearMemory && (
+                <button
+                  type="button"
+                  className="settings-action-button"
+                  disabled={busy || clearingMemory}
+                  onClick={() => void handleClearMemoryClick()}
+                >
+                  {clearingMemory ? (
+                    <LoaderCircle size={14} className="spin" />
+                  ) : memoryCleared ? (
+                    <Check size={14} className="text-success" />
+                  ) : (
+                    <Eraser size={14} />
+                  )}
+                  <span>
+                    {clearingMemory
+                      ? "Clearing memory…"
+                      : memoryCleared
+                      ? "AI memory cleared"
+                      : "Clear AI memory"}
+                  </span>
+                </button>
+              )}
+            </div>
+          )}
+
           {onSwitchAccount && (
             <div className="settings-section settings-divider">
               <div className="settings-section-header">
                 <span>Gmail Account</span>
+                <span className="settings-hint">Read-only</span>
               </div>
               {email && (
                 <div className="settings-account-pill" title={email}>

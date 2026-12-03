@@ -1,13 +1,19 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowUpRight,
+  Check,
+  Copy,
   LoaderCircle,
+  Lock,
   Mail,
   RefreshCw,
+  Search,
   Send,
   ShieldCheck,
   Sparkles,
+  Zap,
 } from "lucide-react";
 import Markdown from "react-markdown";
 
@@ -16,6 +22,7 @@ import type {
   ChatEmailOption,
   ChatResponse,
   Message,
+  SyncStatus,
   ThemeMode,
 } from "./types";
 import { Navbar } from "./components/Navbar";
@@ -96,28 +103,33 @@ function extractContextEmailIds(messages: Message[]): string[] {
 
 const STARTER_PROMPTS: Array<{
   label: string;
+  subtitle: string;
   prompt: string;
   filterId?: "important_unread";
   icon: "important" | "unread" | "spam" | "sent";
 }> = [
   {
     label: "Unread important",
+    subtitle: "Priority triage & action items",
     prompt: "Show my unread important emails",
     filterId: "important_unread",
     icon: "important",
   },
   {
     label: "Unread emails",
+    subtitle: "Catch up on recent messages",
     prompt: "Show my unread emails",
     icon: "unread",
   },
   {
     label: "Check spam",
+    subtitle: "Inspect filtered senders",
     prompt: "Show me emails in spam",
     icon: "spam",
   },
   {
     label: "Sent recently",
+    subtitle: "Track outgoing threads",
     prompt: "What emails did I send recently?",
     icon: "sent",
   },
@@ -130,11 +142,16 @@ function App() {
   const [switchingAccount, setSwitchingAccount] = useState(false);
   const [authError, setAuthError] = useState("");
 
+  const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
+  const [syncing, setSyncing] = useState(false);
+
   const [messages, setMessages] = useState<Message[]>(loadSessionMessages);
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [loadingText, setLoadingText] = useState("Thinking…");
   const [error, setError] = useState("");
+  const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
+  const [showScrollDown, setShowScrollDown] = useState(false);
 
   const [selectedEmailIds, setSelectedEmailIds] = useState<Set<string>>(new Set());
   const [markedReadIds, setMarkedReadIds] = useState<Set<string>>(new Set());
@@ -179,12 +196,46 @@ function App() {
     void checkAuth();
   }, []);
 
+  const fetchSyncStatus = useCallback(async () => {
+    try {
+      const response = await fetch("/api/sync/status", { cache: "no-store" });
+      if (response.ok) {
+        const data = (await response.json()) as SyncStatus;
+        setSyncStatus(data);
+      }
+    } catch {
+      // Non-critical status check
+    }
+  }, []);
+
+  const triggerSyncNow = useCallback(async () => {
+    if (syncing) return;
+    setSyncing(true);
+    try {
+      const response = await fetch("/api/sync/now", { method: "POST" });
+      if (response.ok) {
+        const data = await response.json();
+        setSyncStatus((prev) => ({
+          indexed_count: Number(data.indexed_count ?? prev?.indexed_count ?? 0),
+          backfill_completed: Boolean(data.backfill_completed ?? prev?.backfill_completed),
+          last_synced_at: new Date().toISOString(),
+        }));
+      }
+    } catch {
+      // Ignore transient network errors during background sync
+    } finally {
+      setSyncing(false);
+    }
+  }, [syncing]);
+
   useEffect(() => {
     if (!auth?.connected) return;
+    void fetchSyncStatus();
     const timer = window.setTimeout(() => {
-      void fetch("/api/sync/now", { method: "POST" }).catch(() => {});
+      void triggerSyncNow();
     }, 300);
     return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [auth?.connected]);
 
   // Sync messages to browser sessionStorage so Ctrl+R preserves the active chat
@@ -206,8 +257,22 @@ function App() {
     if (!el) return;
     if (messages.length > 0 || busy) {
       el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+      setShowScrollDown(false);
     }
   }, [messages, busy]);
+
+  function handleChatScroll() {
+    const el = chatBodyRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setShowScrollDown(distanceFromBottom > 140);
+  }
+
+  function scrollToBottom() {
+    const el = chatBodyRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+  }
 
   function handleResetChat() {
     setMessages([]);
@@ -215,10 +280,32 @@ function App() {
     setError("");
     setSelectedEmailIds(new Set());
     setMarkedReadIds(new Set());
+    setShowScrollDown(false);
     try {
       sessionStorage.removeItem(SESSION_STORAGE_KEY);
     } catch {
       // Ignore
+    }
+  }
+
+  async function handleClearMemory(): Promise<boolean> {
+    try {
+      const response = await fetch("/agent/memory/clear", { method: "POST" });
+      return response.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  async function handleCopyMessage(messageId: string, text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedMessageId(messageId);
+      window.setTimeout(() => {
+        setCopiedMessageId((current) => (current === messageId ? null : current));
+      }, 2000);
+    } catch {
+      // Clipboard unavailable
     }
   }
 
@@ -267,6 +354,7 @@ function App() {
       setMessages([]);
       setDraft("");
       setAuthError("");
+      setSyncStatus(null);
       setSelectedEmailIds(new Set());
       setMarkedReadIds(new Set());
       setAuth(data);
@@ -442,8 +530,13 @@ function App() {
     return (
       <div className="auth-screen auth-loading">
         <div className="auth-loading-inner">
-          <LoaderCircle size={26} className="spin" />
-          <span>Connecting…</span>
+          <span className="brand-mark auth-loading-logo">
+            <Mail size={18} />
+          </span>
+          <div className="auth-loading-status">
+            <LoaderCircle size={15} className="spin" />
+            <span>Connecting workspace…</span>
+          </div>
         </div>
       </div>
     );
@@ -456,7 +549,7 @@ function App() {
         <header className="topbar auth-topbar">
           <a className="brand" href="/" aria-label="BridgeAI Email Agent home">
             <span className="brand-mark">
-              <Mail size={18} />
+              <Mail size={16} strokeWidth={2.2} />
             </span>
             <span className="brand-text">
               <strong>BridgeAI</strong>
@@ -474,18 +567,36 @@ function App() {
         </header>
         <main className="auth-main">
           <section className="auth-card">
-            <div className="auth-icon">
-              <Mail size={22} />
+            <div className="auth-card-badge">
+              <Sparkles size={12} />
+              <span>AI Workspace Assistant</span>
             </div>
             <h1>Connect your Gmail</h1>
-            <p>
-              Search every folder, summarize important threads, and ask anything about your inbox in seconds.
+            <p className="auth-subtitle">
+              Triage high-priority messages, search every folder semantically, and summarize long threads in seconds.
             </p>
+
+            <ul className="auth-features">
+              <li>
+                <span className="auth-feature-icon"><Zap size={13} /></span>
+                <span>Instant priority triage &amp; meeting link detection</span>
+              </li>
+              <li>
+                <span className="auth-feature-icon"><Search size={13} /></span>
+                <span>Semantic search across Inbox, Sent, and Spam</span>
+              </li>
+              <li>
+                <span className="auth-feature-icon"><Lock size={13} /></span>
+                <span>Encrypted OAuth tokens · Raw emails stay in Gmail</span>
+              </li>
+            </ul>
+
             {authError && (
               <div className="inline-error" role="status">
                 {authError}
               </div>
             )}
+
             <button
               className="primary-button connect-button"
               type="button"
@@ -493,17 +604,19 @@ function App() {
               disabled={connecting}
             >
               {connecting ? <LoaderCircle size={16} className="spin" /> : <Mail size={16} />}
-              <span>{connecting ? "Connecting…" : "Connect Google"}</span>
+              <span>{connecting ? "Connecting…" : "Continue with Google"}</span>
             </button>
+
             <button
               className="auth-refresh"
               type="button"
               onClick={() => void checkAuth()}
               disabled={connecting}
             >
-              <RefreshCw size={13} />
+              <RefreshCw size={12} />
               <span>Check connection again</span>
             </button>
+
             <p className="auth-privacy">
               <ShieldCheck size={14} />
               <span>Encrypted OAuth · Lightweight summary index only · Raw emails stay in Gmail.</span>
@@ -514,7 +627,7 @@ function App() {
     );
   }
 
-  // Connected Chat Workspace (Top Navbar + Minimal Clean Canvas)
+  // Connected Chat Workspace
   return (
     <div className="app-shell">
       <Navbar
@@ -524,7 +637,11 @@ function App() {
         hasMessages={messages.length > 0}
         themeMode={themeMode}
         resolvedTheme={resolvedTheme}
+        syncStatus={syncStatus}
+        syncing={syncing}
         onChangeTheme={setThemeMode}
+        onSyncNow={() => void triggerSyncNow()}
+        onClearMemory={handleClearMemory}
         onSwitchAccount={() => void switchGoogleAccount()}
         onResetChat={handleResetChat}
       />
@@ -538,8 +655,12 @@ function App() {
             <>
               <div className="empty-state">
                 <div className="empty-hero">
+                  <div className="hero-badge">
+                    <Sparkles size={12} />
+                    <span>Intelligent Inbox Assistant</span>
+                  </div>
                   <h1>What&apos;s on the agenda today?</h1>
-                  <p>Ask BridgeAI across Inbox, Spam, Sent, and instant summaries.</p>
+                  <p>Search across Inbox, Spam, and Sent, triage urgent threads, or ask anything about your emails.</p>
                 </div>
 
                 <ChatComposer
@@ -556,16 +677,21 @@ function App() {
                     <button
                       key={item.label}
                       type="button"
-                      className="starter-pill"
+                      className="starter-card"
                       disabled={busy}
                       onClick={() => void submitMessage(item.prompt, item.filterId)}
                     >
-                      {item.icon === "important" && <Sparkles size={13} />}
-                      {item.icon === "unread" && <Mail size={13} />}
-                      {item.icon === "spam" && <AlertTriangle size={13} />}
-                      {item.icon === "sent" && <Send size={13} />}
-                      <span>{item.label}</span>
-                      <ArrowUpRight size={12} className="starter-arrow" />
+                      <span className="starter-card-icon">
+                        {item.icon === "important" && <Sparkles size={15} />}
+                        {item.icon === "unread" && <Mail size={15} />}
+                        {item.icon === "spam" && <AlertTriangle size={15} />}
+                        {item.icon === "sent" && <Send size={15} />}
+                      </span>
+                      <span className="starter-card-copy">
+                        <strong>{item.label}</strong>
+                        <span>{item.subtitle}</span>
+                      </span>
+                      <ArrowUpRight size={14} className="starter-arrow" />
                     </button>
                   ))}
                 </div>
@@ -578,7 +704,7 @@ function App() {
             </>
           ) : (
             <>
-              <div className="chat-body" ref={chatBodyRef}>
+              <div className="chat-body" ref={chatBodyRef} onScroll={handleChatScroll}>
                 <div className="message-list">
                   {messages.map((message, idx) => (
                     <article className={`message-row ${message.role}`} key={message.id}>
@@ -649,19 +775,43 @@ function App() {
                           </div>
                         )}
 
-                        <time className="message-time" dateTime={message.time.toISOString()}>
-                          {message.time.toLocaleTimeString([], {
-                            hour: "numeric",
-                            minute: "2-digit",
-                          })}
-                        </time>
+                        <div className="message-footer-row">
+                          <time className="message-time tabular-nums" dateTime={message.time.toISOString()}>
+                            {message.time.toLocaleTimeString([], {
+                              hour: "numeric",
+                              minute: "2-digit",
+                            })}
+                          </time>
+
+                          {message.role === "assistant" && (
+                            <button
+                              type="button"
+                              className="copy-message-button"
+                              onClick={() => void handleCopyMessage(message.id, message.text)}
+                              title="Copy response"
+                              aria-label="Copy response"
+                            >
+                              {copiedMessageId === message.id ? (
+                                <>
+                                  <Check size={11} />
+                                  <span>Copied</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy size={11} />
+                                  <span>Copy</span>
+                                </>
+                              )}
+                            </button>
+                          )}
+                        </div>
                       </div>
                     </article>
                   ))}
 
                   {busy && (
                     <div className="message-row assistant" aria-live="polite">
-                      <div className="message-avatar" aria-hidden="true">
+                      <div className="message-avatar is-pulsing" aria-hidden="true">
                         <Sparkles size={14} />
                       </div>
                       <div className="message-content">
@@ -673,6 +823,19 @@ function App() {
                     </div>
                   )}
                 </div>
+
+                {showScrollDown && (
+                  <button
+                    type="button"
+                    className="scroll-bottom-button"
+                    onClick={scrollToBottom}
+                    aria-label="Scroll to latest messages"
+                    title="Scroll to latest"
+                  >
+                    <ArrowDown size={14} />
+                    <span>Latest</span>
+                  </button>
+                )}
               </div>
 
               <div className="composer-dock-wrap">
