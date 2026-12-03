@@ -145,7 +145,7 @@ function App() {
     document.documentElement.style.colorScheme = resolvedTheme;
     const themeMeta = document.querySelector('meta[name="theme-color"]');
     if (themeMeta) {
-      themeMeta.setAttribute("content", resolvedTheme === "dark" ? "#111827" : "#ffffff");
+      themeMeta.setAttribute("content", resolvedTheme === "dark" ? "#09090b" : "#ffffff");
     }
   }, [themeMode, resolvedTheme]);
 
