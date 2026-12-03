@@ -50,11 +50,4 @@ export type QuickPromptItem = {
   icon: "important" | "unread" | "spam" | "sent";
 };
 
-export type ChatThread = {
-  id: string;
-  title: string;
-  updatedAt: string;
-  messages: Message[];
-};
-
 export type ThemeMode = "system" | "light" | "dark";
