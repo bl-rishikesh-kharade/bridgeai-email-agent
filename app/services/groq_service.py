@@ -4,11 +4,11 @@ Provides sub-second response times (~300-500ms) with proactive, human-like reaso
 specifically designed for responsive conversation and future voice interaction.
 """
 
-from dataclasses import dataclass
 import json
 import logging
 from time import perf_counter
-from typing import Any, Optional
+from typing import Any
+
 try:
     from groq import Groq
     HAS_GROQ = True
@@ -17,7 +17,7 @@ except ImportError:
     HAS_GROQ = False
 
 from app.core.config import settings
-from app.core.logger import log_event, logger
+from app.core.logger import log_event
 from app.services.ai_service import AgentToolCall, AgentTurn, AIServiceConfigurationError
 
 
@@ -119,6 +119,18 @@ class GroqService:
 
         return formatted_messages
 
+    @staticmethod
+    def _parse_tool_calls(choice_msg: Any) -> list[AgentToolCall]:
+        tool_calls: list[AgentToolCall] = []
+        for tc in getattr(choice_msg, "tool_calls", None) or []:
+            raw_args = tc.function.arguments
+            try:
+                args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+            except Exception:
+                args = {}
+            tool_calls.append(AgentToolCall(name=tc.function.name, arguments=args or {}))
+        return tool_calls
+
     def agent_turn(
         self,
         messages: Any,
@@ -153,23 +165,9 @@ class GroqService:
                 duration_ms = round((perf_counter() - started) * 1000, 2)
                 log_event("groq.request.completed", model=model_name, duration_ms=duration_ms)
 
-                choice = res.choices[0]
-                choice_msg = choice.message
+                choice_msg = res.choices[0].message
                 content = (choice_msg.content or "").strip()
-
-                tool_calls: list[AgentToolCall] = []
-                if choice_msg.tool_calls:
-                    for tc in choice_msg.tool_calls:
-                        fn_name = tc.function.name
-                        try:
-                            args = (
-                                json.loads(tc.function.arguments)
-                                if isinstance(tc.function.arguments, str)
-                                else tc.function.arguments
-                            )
-                        except Exception:
-                            args = {}
-                        tool_calls.append(AgentToolCall(name=fn_name, arguments=args))
+                tool_calls = self._parse_tool_calls(choice_msg)
 
                 return AgentTurn(
                     text=content,

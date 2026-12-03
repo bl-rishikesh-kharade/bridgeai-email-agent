@@ -19,10 +19,15 @@ dependencies = [
   "google-auth-httplib2",
   "google-auth-oauthlib",
   "email-validator",
+  "psycopg2-binary",
+  "pgvector",
+  "groq",
+  "fastembed",
+  "cryptography",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest", "httpx2"]
+dev = ["pytest", "httpx"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

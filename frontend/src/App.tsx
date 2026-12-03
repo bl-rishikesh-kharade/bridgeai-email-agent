@@ -68,6 +68,32 @@ function loadSessionMessages(): Message[] {
   return [];
 }
 
+function buildHistoryPayload(messages: Message[]): Array<{ role: string; text: string }> {
+  return messages.slice(-6).map((m) => {
+    if (m.role === "assistant" && m.emailOptions && m.emailOptions.length > 0) {
+      const cardList = m.emailOptions
+        .slice(0, 10)
+        .map((e, i) => `${i + 1}. "${e.subject}" from ${e.sender} [id:${e.id}]`)
+        .join("; ");
+      return {
+        role: m.role,
+        text: `${m.text}\n[Displayed email cards: ${cardList}]`.slice(0, 3900),
+      };
+    }
+    return {
+      role: m.role,
+      text: m.text.slice(0, 3900),
+    };
+  });
+}
+
+function extractContextEmailIds(messages: Message[]): string[] {
+  const latestWithIds = [...messages]
+    .reverse()
+    .find((m) => m.role === "assistant" && m.referencedEmailIds && m.referencedEmailIds.length > 0);
+  return latestWithIds?.referencedEmailIds || [];
+}
+
 const STARTER_PROMPTS: Array<{
   label: string;
   prompt: string;
@@ -319,27 +345,8 @@ function App() {
       setLoadingText("Thinking…");
     }
 
-    const historyPayload = messages.slice(-6).map((m) => {
-      if (m.role === "assistant" && m.emailOptions && m.emailOptions.length > 0) {
-        const cardList = m.emailOptions
-          .slice(0, 10)
-          .map((e, i) => `${i + 1}. "${e.subject}" from ${e.sender} [id:${e.id}]`)
-          .join("; ");
-        return {
-          role: m.role,
-          text: `${m.text}\n[Displayed email cards: ${cardList}]`.slice(0, 3900),
-        };
-      }
-      return {
-        role: m.role,
-        text: m.text.slice(0, 3900),
-      };
-    });
-
-    const latestWithIds = [...messages]
-      .reverse()
-      .find((m) => m.role === "assistant" && m.referencedEmailIds && m.referencedEmailIds.length > 0);
-    const contextEmailIds = latestWithIds?.referencedEmailIds || [];
+    const historyPayload = buildHistoryPayload(messages);
+    const contextEmailIds = extractContextEmailIds(messages);
 
     setMessages((current) => [
       ...current,

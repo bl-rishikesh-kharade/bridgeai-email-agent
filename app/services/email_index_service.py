@@ -11,6 +11,12 @@ from typing import Any
 
 from app.core.config import settings
 from app.core.crypto import decrypt_json, encrypt_json
+from app.core.database import (
+    HAS_POSTGRES,
+    ensure_vector_dimension,
+    execute_values,
+    open_pg_connection,
+)
 from app.core.embeddings import (
     EMBEDDING_DIM,
     EMBEDDING_MODEL,
@@ -20,15 +26,17 @@ from app.core.embeddings import (
 from app.core.logger import log_event, logger
 from app.services.email_summary import extract_clean_summary, extract_meeting_url
 
-try:
-    import psycopg2
-    from psycopg2.extras import execute_values
-    from pgvector.psycopg2 import register_vector
-    HAS_POSTGRES = True
-except ImportError:
-    HAS_POSTGRES = False
-
 _BOILERPLATE_SUBJ_PREFIX = re.compile(r"^(?:(?:re|fw|fwd)\s*:\s*)+", re.IGNORECASE)
+
+
+def _empty_sync_state() -> dict[str, Any]:
+    return {
+        "last_history_id": None,
+        "backfill_page_token": None,
+        "backfill_completed": False,
+        "indexed_count": 0,
+        "last_synced_at": None,
+    }
 
 
 def _derive_sender_name(sender_email: str, sender_name: str | None = None) -> str:
@@ -42,8 +50,7 @@ def _derive_sender_name(sender_email: str, sender_name: str | None = None) -> st
 def _extract_topic_keywords(subject: str | None) -> str:
     if not subject:
         return ""
-    stripped = _BOILERPLATE_SUBJ_PREFIX.sub("", subject).strip()
-    return stripped[:300]
+    return _BOILERPLATE_SUBJ_PREFIX.sub("", subject).strip()[:300]
 
 
 def _build_embedding_text(
@@ -90,21 +97,15 @@ class EmailIndexService:
         return self._client
 
     def _get_connection(self):
-        if not self.is_available():
-            return None
-        conn = psycopg2.connect(self.database_url)
-        try:
-            register_vector(conn)
-        except Exception:
-            pass
-        return conn
+        return open_pg_connection(self.database_url)
 
     def _ensure_schema(self) -> None:
         try:
             with self._get_connection() as conn:
                 with conn.cursor() as cur:
                     cur.execute("CREATE EXTENSION IF NOT EXISTS vector;")
-                    cur.execute(f"""
+                    cur.execute(
+                        f"""
                         CREATE TABLE IF NOT EXISTS email_index (
                             id BIGSERIAL PRIMARY KEY,
                             user_email VARCHAR(255) NOT NULL,
@@ -138,28 +139,16 @@ class EmailIndexService:
                             last_synced_at TIMESTAMP WITH TIME ZONE,
                             updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
                         );
-                    """)
-                    cur.execute(
-                        """
-                        SELECT format_type(a.atttypid, a.atttypmod)
-                        FROM pg_attribute a
-                        JOIN pg_class c ON a.attrelid = c.oid
-                        JOIN pg_namespace n ON c.relnamespace = n.oid
-                        WHERE n.nspname = 'public'
-                          AND c.relname = 'email_index'
-                          AND a.attname = 'embedding'
-                          AND NOT a.attisdropped;
                         """
                     )
-                    col_row = cur.fetchone()
-                    expected_type = f"vector({EMBEDDING_DIM})"
-                    if col_row and col_row[0] and col_row[0] != expected_type:
-                        cur.execute("UPDATE email_index SET embedding = NULL;")
-                        cur.execute(f"ALTER TABLE email_index ALTER COLUMN embedding TYPE {expected_type};")
-                        cur.execute("UPDATE mailbox_sync_state SET backfill_completed = FALSE, backfill_page_token = NULL;")
+                    previous_type = ensure_vector_dimension(cur, "email_index", EMBEDDING_DIM)
+                    if previous_type:
+                        cur.execute(
+                            "UPDATE mailbox_sync_state SET backfill_completed = FALSE, backfill_page_token = NULL;"
+                        )
                         log_event(
                             "email_index.schema.migrated_embedding_dim",
-                            from_type=col_row[0],
+                            from_type=previous_type,
                             to_dim=EMBEDDING_DIM,
                         )
                 conn.commit()
@@ -185,9 +174,6 @@ class EmailIndexService:
         """Persist encrypted OAuth credentials so background sync works while user is offline."""
         if not self.is_available() or not user_email or not token_data:
             return False
-        if not token_data.get("refresh_token"):
-            # Only overwrite/store if we have a refresh token (or update existing row if absent)
-            pass
         try:
             encrypted = encrypt_json(token_data)
             with self._get_connection() as conn:
@@ -275,13 +261,7 @@ class EmailIndexService:
 
     def get_sync_state(self, user_email: str) -> dict[str, Any]:
         if not self.is_available() or not user_email:
-            return {
-                "last_history_id": None,
-                "backfill_page_token": None,
-                "backfill_completed": False,
-                "indexed_count": 0,
-                "last_synced_at": None,
-            }
+            return _empty_sync_state()
         try:
             with self._get_connection() as conn:
                 with conn.cursor() as cur:
@@ -296,13 +276,7 @@ class EmailIndexService:
                     )
                     row = cur.fetchone()
             if not row:
-                return {
-                    "last_history_id": None,
-                    "backfill_page_token": None,
-                    "backfill_completed": False,
-                    "indexed_count": 0,
-                    "last_synced_at": None,
-                }
+                return _empty_sync_state()
             return {
                 "last_history_id": row[0],
                 "backfill_page_token": row[1],
@@ -311,13 +285,7 @@ class EmailIndexService:
                 "last_synced_at": row[4],
             }
         except Exception:
-            return {
-                "last_history_id": None,
-                "backfill_page_token": None,
-                "backfill_completed": False,
-                "indexed_count": 0,
-                "last_synced_at": None,
-            }
+            return _empty_sync_state()
 
     def _update_sync_state(
         self,

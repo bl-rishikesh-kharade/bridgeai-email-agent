@@ -1,12 +1,19 @@
 """Local, single-user Google OAuth with an explicit connect action."""
-import os
+import base64
+from datetime import datetime
 import json
-import threading
+import logging
+import os
 from pathlib import Path
+import threading
+import webbrowser
+import wsgiref.simple_server
+import wsgiref.util
 
 # Allow scope modifications from Google (e.g. if user previously granted extra scopes)
 os.environ["OAUTHLIB_RELAX_TOKEN_SCOPE"] = "1"
 
+logger = logging.getLogger(__name__)
 
 
 class GoogleOAuthError(RuntimeError):
@@ -22,7 +29,6 @@ class _HtmlRedirectWSGIApp:
 
     def __call__(self, environ, start_response):
         start_response("200 OK", [("Content-type", "text/html; charset=utf-8")])
-        import wsgiref.util
         self.last_request_uri = wsgiref.util.request_uri(environ)
         html = f"""<!DOCTYPE html>
 <html>
@@ -155,7 +161,6 @@ class GoogleOAuthManager:
         id_token_raw = getattr(creds, "id_token", None) or getattr(flow.oauth2session, "token", {}).get("id_token")
         if id_token_raw and isinstance(id_token_raw, str) and "." in id_token_raw:
             try:
-                import base64
                 payload = id_token_raw.split(".")[1]
                 payload += "=" * (-len(payload) % 4)
                 claims = json.loads(base64.urlsafe_b64decode(payload.encode("ascii")).decode("utf-8"))
@@ -165,14 +170,7 @@ class GoogleOAuthManager:
                 pass
         return token_data
 
-    def credentials_from_token(self, token_data: dict | str):
-        """Build Google Credentials object from token dictionary or JSON string."""
-        from google.oauth2.credentials import Credentials
-        if isinstance(token_data, str):
-            token_data = json.loads(token_data)
-
-        token = token_data.get("token") or token_data.get("access_token")
-        refresh_token = token_data.get("refresh_token")
+    def _resolve_client_fields(self, token_data: dict) -> tuple[str | None, str | None, str]:
         client_config = {}
         try:
             client_config = self.get_client_config()
@@ -182,6 +180,17 @@ class GoogleOAuthManager:
         client_id = token_data.get("client_id") or client_info.get("client_id") or self.client_id
         client_secret = token_data.get("client_secret") or client_info.get("client_secret") or self.client_secret
         token_uri = token_data.get("token_uri") or client_info.get("token_uri") or "https://oauth2.googleapis.com/token"
+        return client_id, client_secret, token_uri
+
+    def credentials_from_token(self, token_data: dict | str):
+        """Build Google Credentials object from token dictionary or JSON string."""
+        from google.oauth2.credentials import Credentials
+        if isinstance(token_data, str):
+            token_data = json.loads(token_data)
+
+        token = token_data.get("token") or token_data.get("access_token")
+        refresh_token = token_data.get("refresh_token")
+        client_id, client_secret, token_uri = self._resolve_client_fields(token_data)
         scopes = token_data.get("scopes") or self.scopes
         if isinstance(scopes, str):
             scopes = scopes.split(" ")
@@ -189,7 +198,6 @@ class GoogleOAuthManager:
         expiry = None
         if token_data.get("expiry"):
             try:
-                from datetime import datetime
                 expiry = datetime.strptime(
                     token_data["expiry"].rstrip("Z").split(".")[0], "%Y-%m-%dT%H:%M:%S"
                 )
@@ -233,15 +241,7 @@ class GoogleOAuthManager:
             if not refresh_token:
                 raise GoogleOAuthError("No refresh token available.")
 
-            client_config = {}
-            try:
-                client_config = self.get_client_config()
-            except Exception:
-                pass
-            client_info = client_config.get("web") or client_config.get("installed", {})
-            client_id = stored.get("client_id") or client_info.get("client_id") or self.client_id
-            client_secret = stored.get("client_secret") or client_info.get("client_secret") or self.client_secret
-            token_uri = stored.get("token_uri") or client_info.get("token_uri") or "https://oauth2.googleapis.com/token"
+            client_id, client_secret, token_uri = self._resolve_client_fields(stored)
 
             creds = Credentials(
                 token=stored.get("token"),
@@ -279,7 +279,6 @@ class GoogleOAuthManager:
             flow = InstalledAppFlow.from_client_secrets_file(str(self.credentials_path), self.scopes)
             credentials = None
             try:
-                import wsgiref.simple_server
                 from google_auth_oauthlib.flow import _ExclusiveWSGIServer, _WSGIRequestHandler
 
                 wsgi_app = _HtmlRedirectWSGIApp(return_url)
@@ -293,7 +292,6 @@ class GoogleOAuthManager:
                 try:
                     flow.redirect_uri = f"http://localhost:{local_server.server_port}/"
                     auth_url, _ = flow.authorization_url(prompt="select_account")
-                    import webbrowser
                     webbrowser.open(auth_url, new=1, autoraise=True)
                     local_server.timeout = 180
                     local_server.handle_request()
@@ -335,8 +333,7 @@ class GoogleOAuthManager:
                 if self.token_path.is_file():
                     self.token_path.unlink()
             except OSError as exc:
-                import logging
-                logging.getLogger(__name__).warning("Could not unlink token file %s: %s", self.token_path, exc)
+                logger.warning("Could not unlink token file %s: %s", self.token_path, exc)
 
     def _load_saved_credentials(self):
         if not self.credentials_path.is_file():
@@ -345,7 +342,6 @@ class GoogleOAuthManager:
             return None
         try:
             from google.auth.transport.requests import Request
-            from google.auth.exceptions import RefreshError
             from google.oauth2.credentials import Credentials
 
             stored_scopes = json.loads(self.token_path.read_text(encoding="utf-8")).get("scopes", [])

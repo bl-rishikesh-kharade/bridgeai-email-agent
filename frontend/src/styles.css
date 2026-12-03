@@ -18,10 +18,6 @@
   --surface-selected: #f4f4f5;
   --surface-code: #f4f4f5;
   --surface-disabled: #e4e4e7;
-  --sidebar-bg: #fafafa;
-  --sidebar-hover: #f4f4f5;
-  --sidebar-active: #e4e4e7;
-  --sidebar-border: #e4e4e7;
   --line: #e4e4e7;
   --line-soft: #f0f0f2;
   --line-hover: #d4d4d8;
@@ -72,10 +68,6 @@
   --surface-selected: #1f1f23;
   --surface-code: #27272a;
   --surface-disabled: #27272a;
-  --sidebar-bg: #111113;
-  --sidebar-hover: #18181b;
-  --sidebar-active: #27272a;
-  --sidebar-border: #27272a;
   --line: #27272a;
   --line-soft: #1c1c20;
   --line-hover: #3f3f46;
@@ -1209,14 +1201,6 @@ p {
   align-items: center;
   justify-content: space-between;
   border-bottom: 1px solid var(--line-soft);
-}
-
-.brand {
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  color: inherit;
-  text-decoration: none;
 }
 
 .brand-mark {

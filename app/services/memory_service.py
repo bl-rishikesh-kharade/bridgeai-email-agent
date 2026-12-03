@@ -5,10 +5,15 @@ across sessions without hardcoded queries.
 """
 
 from concurrent.futures import ThreadPoolExecutor
-import logging
 from typing import Any
 
 from app.core.config import settings
+from app.core.database import (
+    HAS_POSTGRES,
+    ensure_vector_dimension,
+    open_pg_connection,
+    psycopg2,  # re-exported for test patching compatibility
+)
 from app.core.embeddings import (
     EMBEDDING_DIM,
     EMBEDDING_MODEL,
@@ -16,14 +21,6 @@ from app.core.embeddings import (
     generate_single_embedding,
 )
 from app.core.logger import log_event, logger
-
-try:
-    import psycopg2
-    from pgvector.psycopg2 import register_vector
-    HAS_POSTGRES = True
-except ImportError:
-    HAS_POSTGRES = False
-    logger.warning("psycopg2 or pgvector not installed. Background PostgreSQL memory disabled.")
 
 
 class MemoryService:
@@ -37,20 +34,16 @@ class MemoryService:
         if self.database_url and HAS_POSTGRES:
             self._ensure_schema()
 
+    def is_available(self) -> bool:
+        return bool(self.database_url and HAS_POSTGRES)
+
     def _get_embedding_model(self):
         if self._client is None:
             self._client = create_embedding_model()
         return self._client
 
     def _get_connection(self):
-        if not self.database_url or not HAS_POSTGRES:
-            return None
-        conn = psycopg2.connect(self.database_url)
-        try:
-            register_vector(conn)
-        except Exception:
-            pass
-        return conn
+        return open_pg_connection(self.database_url)
 
     def _ensure_schema(self) -> None:
         """Create extension, tables, indexes, and migrate vector column dimension if needed."""
@@ -58,7 +51,8 @@ class MemoryService:
             with self._get_connection() as conn:
                 with conn.cursor() as cur:
                     cur.execute("CREATE EXTENSION IF NOT EXISTS vector;")
-                    cur.execute(f"""
+                    cur.execute(
+                        f"""
                         CREATE TABLE IF NOT EXISTS chat_memories (
                             id BIGSERIAL PRIMARY KEY,
                             user_email VARCHAR(255) NOT NULL,
@@ -75,33 +69,19 @@ class MemoryService:
                         CREATE TABLE IF NOT EXISTS user_email_rules (
                             id BIGSERIAL PRIMARY KEY,
                             user_email VARCHAR(255) NOT NULL,
-                            rule_type VARCHAR(50) NOT NULL, -- 'exclude_sender', 'exclude_keyword', 'priority_override'
-                            target_pattern VARCHAR(255) NOT NULL, -- e.g. 'chitkara.edu.in', 'newsletter'
-                            priority_level VARCHAR(20) DEFAULT NULL, -- 'Critical', 'High', 'Medium', 'Low'
+                            rule_type VARCHAR(50) NOT NULL,
+                            target_pattern VARCHAR(255) NOT NULL,
+                            priority_level VARCHAR(20) DEFAULT NULL,
                             created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
                         );
                         CREATE INDEX IF NOT EXISTS idx_user_rules_email ON user_email_rules(user_email);
-                    """)
-                    cur.execute(
-                        """
-                        SELECT format_type(a.atttypid, a.atttypmod)
-                        FROM pg_attribute a
-                        JOIN pg_class c ON a.attrelid = c.oid
-                        JOIN pg_namespace n ON c.relnamespace = n.oid
-                        WHERE n.nspname = 'public'
-                          AND c.relname = 'chat_memories'
-                          AND a.attname = 'embedding'
-                          AND NOT a.attisdropped;
                         """
                     )
-                    col_row = cur.fetchone()
-                    expected_type = f"vector({EMBEDDING_DIM})"
-                    if col_row and col_row[0] and col_row[0] != expected_type:
-                        cur.execute("UPDATE chat_memories SET embedding = NULL;")
-                        cur.execute(f"ALTER TABLE chat_memories ALTER COLUMN embedding TYPE {expected_type};")
+                    previous_type = ensure_vector_dimension(cur, "chat_memories", EMBEDDING_DIM)
+                    if previous_type:
                         log_event(
                             "memory.schema.migrated_embedding_dim",
-                            from_type=col_row[0],
+                            from_type=previous_type,
                             to_dim=EMBEDDING_DIM,
                         )
                 conn.commit()

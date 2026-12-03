@@ -8,6 +8,24 @@ from app.services.email_summary import batch_summarize_emails, extract_clean_sum
 logger = logging.getLogger(__name__)
 
 
+def _serialize_email_option(email, provider, review: dict, fallback_summary: str | None) -> dict:
+    return {
+        "id": email.id,
+        "gmail_url": provider.gmail_url(email),
+        "meeting_url": extract_meeting_url(email.body),
+        "subject": email.subject,
+        "sender": str(email.sender),
+        "receiver": str(email.receiver),
+        "body_snippet": email.body[:300].strip() if email.body else None,
+        "received_at": email.received_at,
+        "summary": review.get("summary") or fallback_summary or extract_clean_summary(email.body, subject=email.subject),
+        "priority": review.get("priority"),
+        "requires_action": review.get("requires_action"),
+        "requires_attention": review.get("requires_attention"),
+        "action_items": review.get("action_items", []),
+    }
+
+
 def build_router(chat_service, email_provider, oauth_manager=None):
     router = APIRouter(prefix="/agent", tags=["agent"])
 
@@ -36,7 +54,6 @@ def build_router(chat_service, email_provider, oauth_manager=None):
                 for review in result.get("email_reviews", [])
                 if review.get("email_id")
             }
-            # Run fast, pure local 4-stage summarization across all emails (0 API calls/tokens)
             unreviewed = [e for e in email_results if not reviews_by_email_id.get(e.id, {}).get("summary")]
             batch_summaries = batch_summarize_emails(unreviewed) if unreviewed else {}
 
@@ -48,31 +65,17 @@ def build_router(chat_service, email_provider, oauth_manager=None):
                 suggested_choices=result.get("suggested_choices", []),
                 referenced_email_ids=result.get("referenced_email_ids", []),
                 email_options=[
-                    {
-                        "id": email.id,
-                        "gmail_url": active_provider.gmail_url(email),
-                        "meeting_url": extract_meeting_url(email.body),
-                        "subject": email.subject,
-                        "sender": str(email.sender),
-                        "receiver": str(email.receiver),
-                        "body_snippet": email.body[:300].strip() if email.body else None,
-                        "received_at": email.received_at,
-                        "summary": (
-                            reviews_by_email_id.get(email.id, {}).get("summary")
-                            or batch_summaries.get(email.id)
-                            or extract_clean_summary(email.body)
-                        ),
-                        "priority": reviews_by_email_id.get(email.id, {}).get("priority"),
-                        "requires_action": reviews_by_email_id.get(email.id, {}).get("requires_action"),
-                        "requires_attention": reviews_by_email_id.get(email.id, {}).get("requires_attention"),
-                        "action_items": reviews_by_email_id.get(email.id, {}).get("action_items", []),
-                    }
+                    _serialize_email_option(
+                        email,
+                        active_provider,
+                        reviews_by_email_id.get(email.id, {}),
+                        batch_summaries.get(email.id),
+                    )
                     for email in email_results
                 ],
             )
         except Exception as exc:
-            import logging
-            logging.getLogger(__name__).exception("Unexpected error in /agent/chat: %s", exc)
+            logger.exception("Unexpected error in /agent/chat: %s", exc)
             return AgentChatResponse(
                 response="I couldn't complete that request right now. Please try again.",
                 auth_required=False,

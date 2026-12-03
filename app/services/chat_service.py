@@ -1,7 +1,8 @@
-"""Coordinate one chat request with direct Gemini SDK calls and Python tools."""
+"""Coordinate conversational chat turns with Groq/Gemini models and Python email tools."""
 
-import logging
 from functools import wraps
+import logging
+import re
 from time import perf_counter
 from typing import Any
 
@@ -22,10 +23,23 @@ from app.services.memory_service import memory_service as default_memory_service
 
 
 MAX_TOOL_CALLS = 5
-# The workspace shortcut runs its fixed Gmail operation without a Gemini call.
+# Quick workspace shortcuts execute their fixed Gmail tool call without a model round-trip.
 QUICK_ACTION_TOOL_CALLS = {
     "important_unread": ("filter_unread_emails", {"filter_id": "important_unread"}),
 }
+
+_PREFERENCE_PHRASES = (
+    "not important",
+    "don't include",
+    "dont include",
+    "ignore",
+    "skip",
+    "low priority",
+)
+_PREFERENCE_RULE_PATTERN = re.compile(r"(?:from|emails? from|regarding)\s+([a-zA-Z0-9_\-\.]+)", re.IGNORECASE)
+_PREFERENCE_STOPWORDS = frozenset({"me", "my", "you", "the", "an", "a", "all", "any"})
+_CHOICES_PATTERN = re.compile(r"\[\[\s*CHOICES\s*:\s*(.*?)\s*\]\]", re.IGNORECASE | re.DOTALL)
+_CARD_LIST_LINE_PATTERN = re.compile(r"^(\d+[\.\)]|[\*\-•])\s+")
 
 
 def _observe_step(name, step):
@@ -36,19 +50,27 @@ def _observe_step(name, step):
         try:
             result = step(request_context)
         except Exception as exc:
-            log_event("chat.step.failed", level=logging.ERROR, step=name,
-                      duration_ms=round((perf_counter() - started) * 1000, 2),
-                      error_type=type(exc).__name__)
+            log_event(
+                "chat.step.failed",
+                level=logging.ERROR,
+                step=name,
+                duration_ms=round((perf_counter() - started) * 1000, 2),
+                error_type=type(exc).__name__,
+            )
             raise
-        log_event("chat.step.completed", step=name,
-                  result_count=len(result.get("email_results", [])),
-                  duration_ms=round((perf_counter() - started) * 1000, 2))
+        log_event(
+            "chat.step.completed",
+            step=name,
+            result_count=len(result.get("email_results", [])),
+            duration_ms=round((perf_counter() - started) * 1000, 2),
+        )
         return result
+
     return observed
 
 
 class ChatService:
-    """Handle one request with direct Gemini calls and ordinary Python functions."""
+    """Coordinate multi-turn email conversations using Groq (primary) or Gemini (fallback) and Python tools."""
 
     def __init__(
         self,
@@ -59,10 +81,7 @@ class ChatService:
         memory_service=None,
         max_tool_calls: int = MAX_TOOL_CALLS,
     ):
-        self.toolset = EmailAgentTools(
-            email_provider,
-            analyzer=analyzer,
-        )
+        self.toolset = EmailAgentTools(email_provider, analyzer=analyzer)
         self.model_turn = model_turn
         self.memory_service = memory_service if memory_service is not None else default_memory_service
         self.max_tool_calls = max_tool_calls
@@ -76,17 +95,13 @@ class ChatService:
         if not self.memory_service or not raw_msg:
             return existing_rules
         low_msg = raw_msg.lower()
-        if not any(
-            phrase in low_msg
-            for phrase in ("not important", "don't include", "dont include", "ignore", "skip", "low priority")
-        ):
+        if not any(phrase in low_msg for phrase in _PREFERENCE_PHRASES):
             return existing_rules
-        import re
-        match = re.search(r"(?:from|emails? from|regarding)\s+([a-zA-Z0-9_\-\.]+)", raw_msg, re.IGNORECASE)
+        match = _PREFERENCE_RULE_PATTERN.search(raw_msg)
         if not match:
             return existing_rules
         extracted_target = match.group(1).strip()
-        if extracted_target.lower() in {"me", "my", "you", "the", "an", "a", "all", "any"}:
+        if extracted_target.lower() in _PREFERENCE_STOPWORDS:
             return existing_rules
         try:
             self.memory_service.save_user_rule(
@@ -100,50 +115,72 @@ class ChatService:
             logger.debug("Auto rule save failed: %s", exc)
             return existing_rules
 
+    def _load_user_context(self, user_email: str, raw_msg: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        if not self.memory_service:
+            return [], []
+        user_rules: list[dict[str, Any]] = []
+        memories: list[dict[str, Any]] = []
+        try:
+            user_rules = self.memory_service.get_user_rules(user_email)
+        except Exception as exc:
+            logger.debug("User rules retrieval skipped: %s", exc)
+        if raw_msg:
+            try:
+                memories = self.memory_service.retrieve_relevant_memories(user_email, raw_msg, limit=3)
+            except Exception as exc:
+                logger.debug("Memory retrieval skipped: %s", exc)
+            user_rules = self._detect_and_save_preference_rule(user_email, raw_msg, user_rules)
+        return memories, user_rules
+
     def handle_request(self, request: dict[str, Any]) -> dict[str, Any]:
         """Process one message; the temporary request context is discarded afterward."""
         raw_msg = (request.get("message") or "").strip()
         user_email = request.get("user_email") or "default_user@bridgeai.local"
+        memories, user_rules = self._load_user_context(user_email, raw_msg)
 
-        memories: list[dict[str, Any]] = []
-        user_rules: list[dict[str, Any]] = []
-        if self.memory_service:
-            try:
-                user_rules = self.memory_service.get_user_rules(user_email)
-            except Exception as exc:
-                logger.debug("User rules retrieval skipped: %s", exc)
-            if raw_msg:
-                try:
-                    memories = self.memory_service.retrieve_relevant_memories(user_email, raw_msg, limit=3)
-                except Exception as exc:
-                    logger.debug("Memory retrieval skipped: %s", exc)
-                user_rules = self._detect_and_save_preference_rule(user_email, raw_msg, user_rules)
-
-        enriched_request = dict(request)
-        enriched_request["user_email"] = user_email
-        enriched_request["memories"] = memories
-        enriched_request["user_rules"] = user_rules
-
+        enriched_request = {
+            **request,
+            "user_email": user_email,
+            "memories": memories,
+            "user_rules": user_rules,
+        }
         request_context = _observe_step("prepare_request", self._prepare_request)(enriched_request)
-        preset_calls = request_context.get("tool_calls", [])
-        if preset_calls:
+
+        if request_context.get("tool_calls"):
             request_context.update(_observe_step("run_tools", self._run_tools)(request_context))
             if not request_context.get("response") and request_context.get("filter_id") in ("important_unread", "unread"):
-                count = len(request_context.get("email_results", []))
-                if count:
-                    response = f"Found {count} unread {'important ' if request_context.get('filter_id') == 'important_unread' else ''}email(s)."
-                elif request_context.get("used_recent_window"):
-                    response = "No unread emails were found in the last 48 hours."
-                else:
-                    response = "No unread emails were found."
-                request_context["response"] = response
+                request_context["response"] = self._quick_filter_summary(request_context)
 
         while not request_context.get("response"):
-            request_context.update(_observe_step("ask_gemini", self._ask_gemini)(request_context))
+            request_context.update(_observe_step("ask_model", self._ask_model)(request_context))
             if request_context.get("response") or not request_context.get("tool_calls"):
                 break
             request_context.update(_observe_step("run_tools", self._run_tools)(request_context))
 
+        self._finalize_response(request_context)
+
+        if self.memory_service and request_context["response"] and raw_msg and not request.get("skip_memory"):
+            self.memory_service.record_turn_async(
+                user_email=user_email,
+                user_message=raw_msg,
+                agent_response=request_context["response"],
+            )
+
+        request_context.pop("tool_calls", None)
+        request_context.pop("messages", None)
+        return request_context
+
+    @staticmethod
+    def _quick_filter_summary(request_context: dict[str, Any]) -> str:
+        count = len(request_context.get("email_results", []))
+        if count:
+            qualifier = "important " if request_context.get("filter_id") == "important_unread" else ""
+            return f"Found {count} unread {qualifier}email(s)."
+        if request_context.get("used_recent_window"):
+            return "No unread emails were found in the last 48 hours."
+        return "No unread emails were found."
+
+    def _finalize_response(self, request_context: dict[str, Any]) -> None:
         emails = request_context.get("email_results", [])
         resp = request_context.get("response", "")
         cleaned_resp, parsed_choices = self._extract_choices(resp)
@@ -168,56 +205,33 @@ class ChatService:
         request_context["suggested_choices"] = parsed_choices
         request_context["referenced_email_ids"] = referenced_ids
 
-        # Record conversation turn into persistent background memory (non-blocking)
-        if self.memory_service and cleaned_resp and raw_msg and not request.get("skip_memory"):
-            self.memory_service.record_turn_async(
-                user_email=user_email,
-                user_message=raw_msg,
-                agent_response=cleaned_resp,
-            )
-
-        request_context.pop("tool_calls", None)
-        request_context.pop("messages", None)
-        return request_context
-
     @staticmethod
     def _extract_choices(text: str) -> tuple[str, list[dict[str, str]]]:
-        import re
         if not text:
             return "", []
-        pattern = re.compile(r"\[\[\s*CHOICES\s*:\s*(.*?)\s*\]\]", re.IGNORECASE | re.DOTALL)
         choices: list[dict[str, str]] = []
-        match = pattern.search(text)
+        match = _CHOICES_PATTERN.search(text)
         if match:
-            raw_block = match.group(1).strip()
-            for part in raw_block.split(";;"):
+            for part in match.group(1).strip().split(";;"):
                 item = part.strip()
                 if not item:
                     continue
-                if "|" in item:
-                    lbl, prm = item.split("|", 1)
-                else:
-                    lbl, prm = item, item
-                lbl = lbl.strip()[:60]
-                prm = prm.strip()[:300]
+                lbl, prm = item.split("|", 1) if "|" in item else (item, item)
+                lbl, prm = lbl.strip()[:60], prm.strip()[:300]
                 if lbl and prm:
                     choices.append({"label": lbl, "prompt": prm})
                 if len(choices) >= 6:
                     break
-        cleaned = pattern.sub("", text).strip()
+        cleaned = _CHOICES_PATTERN.sub("", text).strip()
         return cleaned, choices
 
     @staticmethod
     def _clean_card_response(text: str, email_count: int) -> str:
-        import re
-        lines = text.strip().split("\n")
         kept_lines = []
-        for line in lines:
+        for line in text.strip().split("\n"):
             stripped = line.strip()
-            # Discard numbered list lines (e.g. "1. ...", "2) ...") or bullet points ("* ...", "- ...", "• ...")
-            if re.match(r"^(\d+[\.\)]|[\*\-•])\s+", stripped):
+            if _CARD_LIST_LINE_PATTERN.match(stripped):
                 continue
-            # Discard lines matching formatted email references like "**Subject** from `sender`..."
             if stripped.startswith("**") and ("from " in stripped or "Received" in stripped):
                 continue
             if stripped:
@@ -230,7 +244,6 @@ class ChatService:
     @staticmethod
     def _prepare_request(request_context: dict[str, Any]) -> dict[str, Any]:
         message = request_context.get("message", "")
-        # Keep immediate multi-turn context lean (last 6 turns) to preserve follow-ups with low token cost
         history = (request_context.get("history") or [])[-6:]
         messages = []
         for turn in history:
@@ -253,7 +266,40 @@ class ChatService:
             "knowledge_older_available": False,
         }
 
-    def _ask_gemini(self, request_context: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _format_model_failure(exc: Exception, request_context: dict[str, Any]) -> dict[str, Any]:
+        emails = request_context.get("email_results", [])
+        reviews = request_context.get("email_reviews", [])
+        if emails:
+            count = len(emails)
+            return {
+                "response": f"Here {'is the' if count == 1 else f'are the {count}'} email{'s' if count != 1 else ''} found in your mailbox:",
+                "tool_calls": [],
+            }
+        if reviews:
+            count = len(reviews)
+            return {
+                "response": f"Here {'is the review' if count == 1 else f'are the reviews for {count} emails'}:",
+                "tool_calls": [],
+            }
+        if request_context.get("tool_call_count", 0) > 0:
+            return {"response": "I checked your mailbox, but didn't find any matching emails.", "tool_calls": []}
+
+        status = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+        err_str = str(exc)
+        if status == 429 or "RESOURCE_EXHAUSTED" in err_str or "rate_limit" in err_str.lower():
+            return {
+                "response": "The AI provider rate limit or daily free-tier request quota has been reached. Please try again shortly.",
+                "tool_calls": [],
+            }
+        if status in {503, 504} or "UNAVAILABLE" in err_str or "DEADLINE_EXCEEDED" in err_str:
+            return {
+                "response": "The AI service is temporarily experiencing high server demand or a timeout. Please try sending your message again in a moment.",
+                "tool_calls": [],
+            }
+        return {"response": "I couldn't complete that request right now. Please try again.", "tool_calls": []}
+
+    def _ask_model(self, request_context: dict[str, Any]) -> dict[str, Any]:
         enabled = request_context.get("tool_call_count", 0) < self.max_tool_calls
         instruction = build_agent_system_prompt(
             current_email_id=request_context.get("current_email_id"),
@@ -262,13 +308,10 @@ class ChatService:
             memories=request_context.get("memories"),
         )
         turn = None
-        # Preferred fast provider (Groq) with automatic Gemini fallback
-        # When a custom mock model_turn is injected (e.g. in unit tests), respect it directly.
         is_custom_mock = self.model_turn != gemini_agent_turn
         if not is_custom_mock and settings.llm_provider == "groq" and settings.groq_api_key:
             try:
-                groq_svc = get_groq_service()
-                turn = groq_svc.agent_turn(
+                turn = get_groq_service().agent_turn(
                     request_context.get("messages", []),
                     TOOL_DECLARATIONS,
                     instruction,
@@ -290,42 +333,11 @@ class ChatService:
             except Exception as exc:
                 logger.warning(
                     "Chat model request failed (error_type=%s, status_code=%s, api_status=%s)",
-                    type(exc).__name__, getattr(exc, "code", None), getattr(exc, "status", None),
+                    type(exc).__name__,
+                    getattr(exc, "code", None) or getattr(exc, "status_code", None),
+                    getattr(exc, "status", None),
                 )
-                # If tool results were already obtained, present them directly to the user
-                emails = request_context.get("email_results", [])
-                reviews = request_context.get("email_reviews", [])
-                if emails:
-                    count = len(emails)
-                    return {
-                        "response": f"Here {'is the' if count == 1 else f'are the {count}'} email{'s' if count != 1 else ''} found in your mailbox:",
-                        "tool_calls": [],
-                    }
-                if reviews:
-                    count = len(reviews)
-                    return {
-                        "response": f"Here {'is the review' if count == 1 else f'are the reviews for {count} emails'}:",
-                        "tool_calls": [],
-                    }
-                if request_context.get("tool_call_count", 0) > 0:
-                    return {
-                        "response": "I checked your mailbox, but didn't find any matching emails.",
-                        "tool_calls": [],
-                    }
-
-                status = getattr(exc, "code", None)
-                err_str = str(exc)
-                if status == 429 or "RESOURCE_EXHAUSTED" in err_str:
-                    return {
-                        "response": "The Gemini API rate limit or daily free-tier request quota has been reached. Please check your Google AI Studio plan or try again shortly.",
-                        "tool_calls": [],
-                    }
-                if status in {503, 504} or "UNAVAILABLE" in err_str or "DEADLINE_EXCEEDED" in err_str:
-                    return {
-                        "response": "The AI service is temporarily experiencing high server demand or timeout on Google's network. Please try sending your message again in a moment.",
-                        "tool_calls": [],
-                    }
-                return {"response": "I couldn't complete that request right now. Please try again.", "tool_calls": []}
+                return self._format_model_failure(exc, request_context)
 
         messages = list(request_context.get("messages", []))
         if turn.model_content is not None:

@@ -1,12 +1,9 @@
-import logging
 import re
 from dataclasses import dataclass
 from typing import Any, Literal
 
 from app.core.logger import log_event
 from app.schemas.email import Email
-
-logger = logging.getLogger("bridgeai")
 
 PriorityLevel = Literal["Critical", "High", "Medium", "Low"]
 
@@ -15,6 +12,46 @@ PRIORITY_RANKS: dict[str, int] = {
     "High": 3,
     "Medium": 2,
     "Low": 1,
+}
+
+_DEFAULT_PRIORITY_RULES: dict[str, list[str]] = {
+    "critical": [
+        "security alert",
+        "unrecognized device",
+        "password reset",
+        "unauthorized access",
+        "critical",
+        "urgent",
+    ],
+    "high": [
+        "fee",
+        "st-ii",
+        "rubrics",
+        "evaluation",
+        "deadline",
+        "due date",
+        "interview",
+        "invoice",
+        "payment",
+        "action required",
+        "mandatory",
+    ],
+    "medium": [
+        "update",
+        "meeting",
+        "sync",
+        "announcement",
+        "schedule",
+        "reminder",
+        "circular",
+    ],
+    "low": [
+        "newsletter",
+        "digest",
+        "promotional",
+        "marketing",
+        "unsubscribe",
+    ],
 }
 
 
@@ -36,67 +73,17 @@ class EmailSignalEngine:
         """Return dynamic baseline heuristic rules (augmented at runtime by PostgreSQL user_email_rules)."""
         if self._custom_config is not None:
             return self._custom_config
-        return self._default_config()
-
-    def _default_config(self) -> dict[str, Any]:
-        return {
-            "user_name": self.user_name,
-            "priority_rules": {
-                "critical": [
-                    "security alert",
-                    "unrecognized device",
-                    "password reset",
-                    "unauthorized access",
-                    "critical",
-                    "urgent",
-                ],
-                "high": [
-                    "fee",
-                    "st-ii",
-                    "rubrics",
-                    "evaluation",
-                    "deadline",
-                    "due date",
-                    "interview",
-                    "invoice",
-                    "payment",
-                    "action required",
-                    "mandatory",
-                ],
-                "medium": [
-                    "update",
-                    "meeting",
-                    "sync",
-                    "announcement",
-                    "schedule",
-                    "reminder",
-                    "circular",
-                ],
-                "low": [
-                    "newsletter",
-                    "digest",
-                    "promotional",
-                    "marketing",
-                    "unsubscribe",
-                ],
-            },
-        }
+        return {"user_name": self.user_name, "priority_rules": _DEFAULT_PRIORITY_RULES}
 
     @staticmethod
     def _matches_keyword(kw: str, sender: str, subject: str, body: str) -> bool:
         kw = kw.strip().casefold()
         if not kw:
             return False
-        # If keyword looks like a domain or email address (contains @ or .)
         if "@" in kw or "." in kw:
             return kw in sender or kw in subject or kw in body
-        # For general words/phrases, use word boundary regex to avoid partial word matches (e.g. 'exam' in 'example.com', 'fee' in 'coffee')
         pattern = rf"\b{re.escape(kw)}\b"
-        return bool(
-            re.search(pattern, subject)
-            or re.search(pattern, body)
-            or re.search(pattern, sender)
-        )
+        return bool(re.search(pattern, subject) or re.search(pattern, body) or re.search(pattern, sender))
 
     def evaluate_email(self, email: Email, *, user_name_override: str | None = None) -> EmailSignalMatch:
         """Evaluate a single email against baseline priority heuristics and user mentions."""
@@ -108,7 +95,6 @@ class EmailSignalEngine:
         body = email.body.casefold()
         sender = email.sender.casefold()
 
-        # Check for explicit user name mention in body or subject (as per technical specification requirement)
         has_user_mention = bool(
             user_name
             and (
@@ -117,68 +103,29 @@ class EmailSignalEngine:
             )
         )
 
-        # 1. Critical Check
-        critical_kws = rules.get("critical", ["security alert", "unrecognized device", "critical"])
-        if any(self._matches_keyword(kw, sender, subject, body) for kw in critical_kws):
-            return EmailSignalMatch(
-                email=email,
-                priority="Critical",
-                matched_signals=["critical.rule"],
-                has_user_mention=has_user_mention,
-                is_important=True,
-            )
+        if any(self._matches_keyword(kw, sender, subject, body) for kw in rules.get("critical", _DEFAULT_PRIORITY_RULES["critical"])):
+            return EmailSignalMatch(email=email, priority="Critical", matched_signals=["critical.rule"], has_user_mention=has_user_mention, is_important=True)
 
-        # 2. User name mention explicitly elevates to High
         if has_user_mention:
-            return EmailSignalMatch(
-                email=email,
-                priority="High",
-                matched_signals=["user.name_mention"],
-                has_user_mention=True,
-                is_important=True,
-            )
+            return EmailSignalMatch(email=email, priority="High", matched_signals=["user.name_mention"], has_user_mention=True, is_important=True)
 
-        # 3. High Check
-        high_kws = rules.get("high", ["fee", "st-ii", "rubrics", "evaluation", "deadline"])
-        if any(self._matches_keyword(kw, sender, subject, body) for kw in high_kws):
-            return EmailSignalMatch(
-                email=email,
-                priority="High",
-                matched_signals=["high.rule"],
-                has_user_mention=has_user_mention,
-                is_important=True,
-            )
-
-        # 4. Low Check
-        low_kws = rules.get("low", ["newsletter", "digest", "promotional", "unsubscribe"])
-        if any(self._matches_keyword(kw, sender, subject, body) for kw in low_kws):
-            return EmailSignalMatch(
-                email=email,
-                priority="Low",
-                matched_signals=["low.rule"],
-                has_user_mention=False,
-                is_important=False,
-            )
-
-        # 5. Medium Check
-        medium_kws = rules.get("medium", ["update", "meeting", "sync"])
-        if any(self._matches_keyword(kw, sender, subject, body) for kw in medium_kws):
-            return EmailSignalMatch(
-                email=email,
-                priority="Medium",
-                matched_signals=["medium.rule"],
-                has_user_mention=False,
-                is_important=False,
-            )
-
-        # Default priority
-        return EmailSignalMatch(
-            email=email,
-            priority="Medium",
-            matched_signals=["default"],
-            has_user_mention=False,
-            is_important=False,
+        tier_specs: tuple[tuple[str, PriorityLevel, bool], ...] = (
+            ("high", "High", True),
+            ("low", "Low", False),
+            ("medium", "Medium", False),
         )
+        for rule_key, priority_label, is_imp in tier_specs:
+            kws = rules.get(rule_key, _DEFAULT_PRIORITY_RULES[rule_key])
+            if any(self._matches_keyword(kw, sender, subject, body) for kw in kws):
+                return EmailSignalMatch(
+                    email=email,
+                    priority=priority_label,
+                    matched_signals=[f"{rule_key}.rule"],
+                    has_user_mention=has_user_mention if is_imp else False,
+                    is_important=is_imp,
+                )
+
+        return EmailSignalMatch(email=email, priority="Medium", matched_signals=["default"], has_user_mention=False, is_important=False)
 
     def filter_and_rank_emails(
         self,

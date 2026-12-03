@@ -17,10 +17,12 @@ from app.core.config import settings
 _SAFE_FIELDS = (
     "event", "step", "operation", "duration_ms",
     "result_count", "error_type", "status_code", "api_status", "model",
-    "environment",
-    "log_file", "tool_name", "reason",
+    "environment", "log_file", "tool_name", "reason",
     "cause_type", "winerror", "errno",
     "user_email", "has_vector", "database", "count", "deleted_count",
+    "embedding_model", "from_type", "to_dim", "rule_type", "accounts",
+    "total_evaluated", "matched_count", "critical_count", "high_count",
+    "from_model", "to_model",
 )
 
 

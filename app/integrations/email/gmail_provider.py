@@ -3,7 +3,7 @@ import base64
 import logging
 from datetime import datetime, timezone
 from email.utils import getaddresses
-from urllib.parse import quote, urlencode
+from urllib.parse import quote
 from app.core.logger import log_event
 from app.integrations.google.oauth import GoogleOAuthManager
 from app.schemas.email import Email
@@ -159,6 +159,82 @@ class GmailEmailProvider:
                 return True
         return False
 
+    @staticmethod
+    def _status_code(exc: Exception) -> int | None:
+        return getattr(getattr(exc, "resp", None), "status", None)
+
+    def _fetch_messages_by_ids(
+        self,
+        target_ids: list[str],
+        *,
+        batch_size: int = 50,
+        raise_if_all_failed: bool = False,
+    ) -> list[Email]:
+        messages: list[Email] = []
+        skipped = 0
+        batch_succeeded = False
+
+        can_batch = hasattr(self._gmail, "new_batch_http_request") and callable(
+            getattr(self._gmail, "new_batch_http_request")
+        )
+        if can_batch:
+            try:
+                messages_by_id: dict[str, Email] = {}
+                for chunk_start in range(0, len(target_ids), batch_size):
+                    chunk = target_ids[chunk_start : chunk_start + batch_size]
+                    batch = self._gmail.new_batch_http_request()
+
+                    def _make_callback(mid: str):
+                        def _cb(request_id, response, exception):
+                            nonlocal skipped
+                            if exception is None and response:
+                                try:
+                                    messages_by_id[mid] = self.map_message(response)
+                                except Exception:
+                                    skipped += 1
+                            else:
+                                if self._status_code(exception) in {401, 403}:
+                                    raise exception
+                                skipped += 1
+                        return _cb
+
+                    for mid in chunk:
+                        if mid:
+                            req = self._gmail.users().messages().get(userId="me", id=mid, format="full")
+                            batch.add(req, callback=_make_callback(mid))
+                    batch.execute()
+
+                messages = [messages_by_id[mid] for mid in target_ids if mid in messages_by_id]
+                batch_succeeded = True
+            except Exception as batch_exc:
+                if self._status_code(batch_exc) in {401, 403}:
+                    raise batch_exc
+                messages = []
+                skipped = 0
+
+        # Sequential retrieval fallback (also used for mock fixtures without BatchHttpRequest)
+        if not batch_succeeded or (raise_if_all_failed and not messages):
+            for mid in target_ids:
+                try:
+                    email = self.get_email(mid, _retry=False)
+                except GmailAuthorizationError:
+                    raise
+                except GmailProviderError:
+                    if raise_if_all_failed:
+                        log_event(
+                            "gmail.message.skipped",
+                            level=logging.WARNING,
+                            reason="malformed_message_metadata",
+                        )
+                    skipped += 1
+                    continue
+                if email is not None:
+                    messages.append(email)
+
+        if raise_if_all_failed and skipped and not messages and target_ids:
+            raise GmailProviderError("Gmail messages could not be parsed.")
+        return messages
+
     def list_emails(
         self, limit: int = 50, *, query: str | None = None,
         label_ids: list[str] | None = None,
@@ -188,76 +264,12 @@ class GmailEmailProvider:
             target_refs = refs[:limit]
             if not target_refs:
                 return []
-
-            messages = []
-            skipped = 0
-
-            # 1. Fast parallel batch retrieval using Gmail BatchHttpRequest (40x faster)
-            can_batch = hasattr(self._gmail, "new_batch_http_request") and callable(getattr(self._gmail, "new_batch_http_request"))
-            if can_batch:
-                try:
-                    messages_by_id = {}
-                    batch_size = 50
-                    for chunk_start in range(0, len(target_refs), batch_size):
-                        chunk = target_refs[chunk_start : chunk_start + batch_size]
-                        batch = self._gmail.new_batch_http_request()
-
-                        def _make_callback(mid):
-                            def _cb(request_id, response, exception):
-                                nonlocal skipped
-                                if exception is None and response:
-                                    try:
-                                        messages_by_id[mid] = self.map_message(response)
-                                    except Exception:
-                                        skipped += 1
-                                else:
-                                    if getattr(exception, "resp", None) is not None and getattr(exception.resp, "status", None) in {401, 403}:
-                                        raise exception
-                                    skipped += 1
-                            return _cb
-
-                        for ref in chunk:
-                            mid = ref.get("id", "")
-                            if mid:
-                                req = self._gmail.users().messages().get(userId="me", id=mid, format="full")
-                                batch.add(req, callback=_make_callback(mid))
-                        batch.execute()
-
-                    for ref in target_refs:
-                        mid = ref.get("id", "")
-                        if mid in messages_by_id:
-                            messages.append(messages_by_id[mid])
-                except Exception as batch_exc:
-                    if getattr(batch_exc, "resp", None) is not None and getattr(batch_exc.resp, "status", None) in {401, 403}:
-                        raise batch_exc
-                    # Fallback to sequential retrieval
-                    messages = []
-                    skipped = 0
-
-            # 2. Sequential retrieval fallback (also used for mock fixtures in tests)
-            if not messages:
-                for ref in target_refs:
-                    try:
-                        email = self.get_email(ref.get("id", ""), _retry=False)
-                    except GmailAuthorizationError:
-                        raise
-                    except GmailProviderError:
-                        log_event(
-                            "gmail.message.skipped", level=logging.WARNING,
-                            reason="malformed_message_metadata",
-                        )
-                        skipped += 1
-                        continue
-                    if email is not None:
-                        messages.append(email)
-
-            if skipped and not messages and target_refs:
-                raise GmailProviderError("Gmail messages could not be parsed.")
-            return messages
+            target_ids = [ref.get("id", "") for ref in target_refs]
+            return self._fetch_messages_by_ids(target_ids, raise_if_all_failed=True)
         except GmailProviderError:
             raise
         except Exception as exc:
-            if getattr(exc, "resp", None) is not None and getattr(exc.resp, "status", None) in {401, 403}:
+            if self._status_code(exc) in {401, 403}:
                 if _retry and self._oauth_manager:
                     self.refresh_and_reset()
                     return self.list_emails(limit, query=query, label_ids=label_ids, include_spam_trash=include_spam_trash, _retry=False)
@@ -380,53 +392,11 @@ class GmailEmailProvider:
         if not clean_ids:
             return []
         try:
-            messages: list[Email] = []
-            can_batch = hasattr(self._gmail, "new_batch_http_request") and callable(getattr(self._gmail, "new_batch_http_request"))
-            if can_batch:
-                try:
-                    messages_by_id: dict[str, Email] = {}
-                    for chunk_start in range(0, len(clean_ids), batch_size):
-                        chunk = clean_ids[chunk_start : chunk_start + batch_size]
-                        batch = self._gmail.new_batch_http_request()
-
-                        def _make_callback(mid):
-                            def _cb(request_id, response, exception):
-                                if exception is None and response:
-                                    try:
-                                        messages_by_id[mid] = self.map_message(response)
-                                    except Exception:
-                                        pass
-                                elif getattr(exception, "resp", None) is not None and getattr(exception.resp, "status", None) in {401, 403}:
-                                    raise exception
-                            return _cb
-
-                        for mid in chunk:
-                            req = self._gmail.users().messages().get(userId="me", id=mid, format="full")
-                            batch.add(req, callback=_make_callback(mid))
-                        batch.execute()
-
-                    for mid in clean_ids:
-                        if mid in messages_by_id:
-                            messages.append(messages_by_id[mid])
-                    return messages
-                except Exception as batch_exc:
-                    if getattr(batch_exc, "resp", None) is not None and getattr(batch_exc.resp, "status", None) in {401, 403}:
-                        raise batch_exc
-
-            for mid in clean_ids:
-                try:
-                    email = self.get_email(mid, _retry=False)
-                    if email is not None:
-                        messages.append(email)
-                except GmailAuthorizationError:
-                    raise
-                except GmailProviderError:
-                    continue
-            return messages
+            return self._fetch_messages_by_ids(clean_ids, batch_size=batch_size)
         except GmailProviderError:
             raise
         except Exception as exc:
-            if getattr(exc, "resp", None) is not None and getattr(exc.resp, "status", None) in {401, 403}:
+            if self._status_code(exc) in {401, 403}:
                 if _retry and self._oauth_manager:
                     self.refresh_and_reset()
                     return self.fetch_emails_by_ids(clean_ids, batch_size=batch_size, _retry=False)
@@ -443,7 +413,7 @@ class GmailEmailProvider:
             hist_id = profile.get("historyId")
             return str(hist_id) if hist_id is not None else None
         except Exception as exc:
-            if getattr(exc, "resp", None) is not None and getattr(exc.resp, "status", None) in {401, 403}:
+            if self._status_code(exc) in {401, 403}:
                 if _retry and self._oauth_manager:
                     self.refresh_and_reset()
                     return self.get_profile_history_id(_retry=False)
@@ -472,7 +442,7 @@ class GmailEmailProvider:
             ids = [str(m.get("id")) for m in result.get("messages", []) if m.get("id")]
             return ids, result.get("nextPageToken")
         except Exception as exc:
-            if getattr(exc, "resp", None) is not None and getattr(exc.resp, "status", None) in {401, 403}:
+            if self._status_code(exc) in {401, 403}:
                 if _retry and self._oauth_manager:
                     self.refresh_and_reset()
                     return self.list_message_ids_page(
@@ -518,21 +488,12 @@ class GmailEmailProvider:
                     latest_history_id = str(resp["historyId"])
 
                 for record in resp.get("history", []):
-                    for item in record.get("messagesAdded", []):
-                        mid = (item.get("message") or {}).get("id")
-                        if mid and mid not in seen_upserts:
-                            seen_upserts.add(mid)
-                            upsert_ids.append(mid)
-                    for item in record.get("labelAdded", []):
-                        mid = (item.get("message") or {}).get("id")
-                        if mid and mid not in seen_upserts:
-                            seen_upserts.add(mid)
-                            upsert_ids.append(mid)
-                    for item in record.get("labelRemoved", []):
-                        mid = (item.get("message") or {}).get("id")
-                        if mid and mid not in seen_upserts:
-                            seen_upserts.add(mid)
-                            upsert_ids.append(mid)
+                    for key in ("messagesAdded", "labelAdded", "labelRemoved"):
+                        for item in record.get(key, []):
+                            mid = (item.get("message") or {}).get("id")
+                            if mid and mid not in seen_upserts:
+                                seen_upserts.add(mid)
+                                upsert_ids.append(mid)
                     for item in record.get("messagesDeleted", []):
                         mid = (item.get("message") or {}).get("id")
                         if mid and mid not in seen_deletes:
@@ -548,7 +509,7 @@ class GmailEmailProvider:
                 upsert_ids = [mid for mid in upsert_ids if mid not in seen_deletes]
             return upsert_ids, deleted_ids, latest_history_id, False
         except Exception as exc:
-            status = getattr(getattr(exc, "resp", None), "status", None)
+            status = self._status_code(exc)
             if status == 404:
                 return [], [], None, True
             if status in {401, 403}:
