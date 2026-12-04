@@ -26,10 +26,13 @@ from app.core.embeddings import (
 )
 from app.core.logger import log_event, logger
 from app.schemas.email import Email
-from app.services.email_signals import EmailSignalEngine, PRIORITY_RANKS
+from app.services.email_signals import EmailSignalEngine, PRIORITY_RANKS, extract_sender_address
 from app.services.email_summary import extract_clean_summary, extract_meeting_url
+from app.services.memory_service import memory_service as default_memory_service, parse_preference_tokens
 
 _BOILERPLATE_SUBJ_PREFIX = re.compile(r"^(?:(?:re|fw|fwd)\s*:\s*)+", re.IGNORECASE)
+_BULK_ADDR_RE = re.compile(r"(no[-_.]?reply|newsletter|marketing|promo|digest|updates@|notifications@)", re.IGNORECASE)
+_UNSUBSCRIBE_RE = re.compile(r"\b(unsubscribe|opt[\s-]?out|view in browser|manage preferences)\b", re.IGNORECASE)
 _INDEX_SIGNAL_ENGINE = EmailSignalEngine()
 
 
@@ -75,10 +78,11 @@ def _build_embedding_text(
 
 
 class EmailIndexService:
-    """Manages lightweight email summary indexing, incremental Gmail delta sync, and hybrid search."""
+    """Manages lightweight email summary indexing, Smart Ingest Gatekeeper, delta sync, and hybrid search."""
 
-    def __init__(self, database_url: str | None = None):
+    def __init__(self, database_url: str | None = None, memory_service=None):
         self.database_url = database_url if database_url is not None else settings.database_url
+        self.memory_service = memory_service if memory_service is not None else default_memory_service
         self._client: Any = None
         self._sync_locks: dict[str, threading.Lock] = {}
         self._global_lock = threading.Lock()
@@ -470,6 +474,129 @@ class EmailIndexService:
         except Exception:
             return 0
 
+    @staticmethod
+    def should_ingest_email(
+        email: Any,
+        *,
+        exclude_senders: list[str] | None = None,
+        exclude_keywords: list[str] | None = None,
+        vip_senders: list[str] | None = None,
+        sender_affinity: dict[str, float] | None = None,
+    ) -> bool:
+        """Smart Ingest Gatekeeper: filter bulk noise and muted senders before storing/embedding in DB."""
+        sender_raw = str(getattr(email, "sender", "") or "").lower()
+        sender_addr = extract_sender_address(sender_raw)
+        subject_raw = str(getattr(email, "subject", "") or "").lower()
+        body_snippet = str(getattr(email, "body", "") or "")[:1200].lower()
+        labels = {str(lbl).upper() for lbl in (getattr(email, "labels", None) or [])}
+
+        if any(pat.lower() in sender_raw for pat in (exclude_senders or []) if pat and pat.strip()):
+            return False
+        text_blob = f"{subject_raw} {body_snippet}"
+        if any(pat.lower() in text_blob for pat in (exclude_keywords or []) if pat and pat.strip()):
+            return False
+
+        # Never skip starred, Gmail-important, VIP, or positively engaged contacts
+        if "STARRED" in labels or "IMPORTANT" in labels:
+            return True
+        if any(vip.lower() in sender_raw for vip in (vip_senders or []) if vip and vip.strip()):
+            return True
+        aff_map = sender_affinity or {}
+        if aff_map.get(sender_addr, 0.0) > 0.0:
+            return True
+
+        # Drop promotional/social/automated newsletter blasts before consuming vector DB space
+        if labels & {"CATEGORY_PROMOTIONS", "CATEGORY_SOCIAL"}:
+            return False
+        if _BULK_ADDR_RE.search(sender_addr) and _UNSUBSCRIBE_RE.search(body_snippet):
+            return False
+        if aff_map.get(sender_addr, 0.0) <= -0.35:
+            return False
+        return True
+
+    def _filter_emails_for_ingest(self, user_email: str, emails: list[Any]) -> tuple[list[Any], int]:
+        """Run Smart Ingest Gatekeeper and record lightweight skip/sent stats cleanly."""
+        if not emails:
+            return [], 0
+        mem = self.memory_service
+        exclude_senders: list[str] = []
+        exclude_keywords: list[str] = []
+        vip_senders: list[str] = []
+        sender_affinity: dict[str, float] = {}
+        if mem and mem.is_available():
+            try:
+                for r in mem.get_user_rules(user_email):
+                    if r.get("rule_type") == "exclude_sender" and r.get("target_pattern"):
+                        exclude_senders.append(r["target_pattern"])
+                    elif r.get("rule_type") == "exclude_keyword" and r.get("target_pattern"):
+                        exclude_keywords.append(r["target_pattern"])
+                profile = mem.get_user_profile(user_email)
+                vip_senders = parse_preference_tokens(profile.get("vip_senders"))
+                sender_affinity = mem.get_sender_affinity_map(user_email)
+            except Exception:
+                pass
+
+        kept: list[Any] = []
+        skipped = 0
+        interaction_events: list[dict[str, Any]] = []
+        user_lower = (user_email or "").strip().lower()
+
+        for em in emails:
+            labels = {str(lbl).upper() for lbl in (getattr(em, "labels", None) or [])}
+            if "SENT" in labels:
+                rcpt = extract_sender_address(str(getattr(em, "receiver", "") or ""))
+                if rcpt and rcpt != user_lower and "@" in rcpt:
+                    interaction_events.append({"sender_email": rcpt, "sent_delta": 1})
+
+            if self.should_ingest_email(
+                em,
+                exclude_senders=exclude_senders,
+                exclude_keywords=exclude_keywords,
+                vip_senders=vip_senders,
+                sender_affinity=sender_affinity,
+            ):
+                kept.append(em)
+            else:
+                skipped += 1
+                s_addr = extract_sender_address(str(getattr(em, "sender", "") or ""))
+                if s_addr and "@" in s_addr:
+                    interaction_events.append({
+                        "sender_email": s_addr,
+                        "display_name": getattr(em, "sender_name", None),
+                        "skip_delta": 1,
+                    })
+
+        if interaction_events and mem and mem.is_available():
+            try:
+                mem.record_sender_interactions(user_email, interaction_events)
+            except Exception:
+                pass
+        if skipped:
+            log_event("email_index.gatekeeper.skipped_noise", user_email=user_email, skipped_count=skipped)
+        return kept, skipped
+
+    def _seed_sent_sender_affinity(self, user_email: str, provider: Any) -> int:
+        """Learn who the user actually emails by inspecting recent Sent recipients on initial sync."""
+        mem = self.memory_service
+        if not mem or not mem.is_available() or not hasattr(provider, "list_emails"):
+            return 0
+        try:
+            if hasattr(provider, "list_filtered_emails"):
+                sent_emails = provider.list_filtered_emails("sent", limit=25)
+            else:
+                sent_emails = provider.list_emails(25, label_ids=["SENT"])
+            user_lower = (user_email or "").strip().lower()
+            events: list[dict[str, Any]] = []
+            for em in sent_emails or []:
+                rcpt = extract_sender_address(str(getattr(em, "receiver", "") or ""))
+                if rcpt and rcpt != user_lower and "@" in rcpt:
+                    events.append({"sender_email": rcpt, "sent_delta": 1})
+            if events:
+                return mem.record_sender_interactions(user_email, events)
+        except Exception as exc:
+            logger.debug("Sent affinity seeding skipped: %s", exc)
+        return 0
+
     def sync_user_mailbox(
         self,
         user_email: str,
@@ -480,7 +607,7 @@ class EmailIndexService:
         min_interval_seconds: int = 60,
         include_backfill: bool = True,
     ) -> dict[str, Any]:
-        """Run incremental delta sync via Gmail historyId + one progressive backfill chunk."""
+        """Run incremental delta sync via Gmail historyId + Smart Ingest Gatekeeper + progressive backfill."""
         if not self.is_available() or not user_email or provider is None:
             return {"synced": False, "indexed": 0}
 
@@ -503,6 +630,7 @@ class EmailIndexService:
                     return {"synced": True, "throttled": True, "indexed": 0, **state}
 
             indexed_total = 0
+            skipped_noise_total = 0
             new_hist_id: str | None = None
             last_hist_id = state.get("last_history_id")
 
@@ -513,7 +641,6 @@ class EmailIndexService:
                     max_results=max_new,
                 )
                 if expired_404:
-                    # Auto-recover cleanly if user was offline >7 days and Gmail expired historyId
                     fallback_query = "newer_than:14d"
                     if state.get("last_synced_at"):
                         dt = state["last_synced_at"] - timedelta(days=1)
@@ -525,16 +652,21 @@ class EmailIndexService:
                     )
                     if recover_ids:
                         emails = provider.fetch_emails_by_ids(recover_ids[:max_new])
-                        indexed_total += self.index_emails(user_email, emails)
+                        kept, skipped = self._filter_emails_for_ingest(user_email, emails)
+                        skipped_noise_total += skipped
+                        indexed_total += self.index_emails(user_email, kept)
                     new_hist_id = provider.get_profile_history_id()
                 else:
                     if deleted_ids:
                         self.delete_emails(user_email, deleted_ids)
                     if upsert_ids:
                         emails = provider.fetch_emails_by_ids(upsert_ids[:max_new])
-                        indexed_total += self.index_emails(user_email, emails)
+                        kept, skipped = self._filter_emails_for_ingest(user_email, emails)
+                        skipped_noise_total += skipped
+                        indexed_total += self.index_emails(user_email, kept)
                     new_hist_id = latest_hist or last_hist_id
             else:
+                self._seed_sent_sender_affinity(user_email, provider)
                 new_hist_id = provider.get_profile_history_id()
 
             # 2. Progressive All-Email Historical Backfill (newest-first, 1 chunk per call)
@@ -553,7 +685,9 @@ class EmailIndexService:
                     missing_ids = [mid for mid in page_ids if mid not in already]
                     if missing_ids:
                         emails = provider.fetch_emails_by_ids(missing_ids)
-                        indexed_total += self.index_emails(user_email, emails)
+                        kept, skipped = self._filter_emails_for_ingest(user_email, emails)
+                        skipped_noise_total += skipped
+                        indexed_total += self.index_emails(user_email, kept)
                 next_token = next_page_token
                 update_backfill_token = True
                 backfill_done = next_page_token is None
@@ -569,6 +703,7 @@ class EmailIndexService:
             return {
                 "synced": True,
                 "indexed": indexed_total,
+                "skipped_noise": skipped_noise_total,
                 **updated_state,
             }
         except Exception as exc:
@@ -626,10 +761,15 @@ class EmailIndexService:
         limit: int = 15,
         priority_overrides: dict[str, str] | None = None,
         user_name_override: str | None = None,
+        vip_senders: list[str] | None = None,
+        focus_topics: list[str] | None = None,
+        sender_affinity: dict[str, float] | None = None,
+        topic_boosts: dict[str, float] | None = None,
     ) -> list[dict[str, Any]]:
         overrides = {k.strip().casefold(): v for k, v in (priority_overrides or {}).items() if k and k.strip()}
         matches: list[dict[str, Any]] = []
         safe_receiver = (user_email or "").strip() or "user"
+        boosts = topic_boosts or {}
 
         for r in rows:
             mid, tid, s_name, s_email, subj, recv_at, labels_raw, is_unread, has_meet, summary, topic_kw, score = r
@@ -652,6 +792,10 @@ class EmailIndexService:
             signal = _INDEX_SIGNAL_ENGINE.evaluate_email(
                 temp_email,
                 user_name_override=user_name_override if user_name_override is not None else "",
+                vip_senders=vip_senders,
+                focus_topics=focus_topics,
+                sender_affinity=sender_affinity,
+                topic_boost=float(boosts.get(str(mid), 0.0)),
             )
             priority = signal.priority
             is_imp = signal.is_important or ("IMPORTANT" in labels and priority not in ("Low",))
@@ -667,6 +811,7 @@ class EmailIndexService:
             if only_important and not is_imp:
                 continue
 
+            learned_score = round(signal.affinity_score + 0.6 * signal.topic_boost, 3)
             matches.append({
                 "gmail_message_id": mid,
                 "thread_id": tid,
@@ -680,17 +825,19 @@ class EmailIndexService:
                 "compact_summary": summary,
                 "topic_keywords": topic_kw,
                 "priority": priority,
-                "score": round(float(score), 3),
+                "score": round(float(score) + max(0.0, 0.2 * signal.affinity_score), 3),
                 "_rank": PRIORITY_RANKS.get(priority, 1),
+                "_learned": learned_score,
                 "_ts": recv_at.timestamp() if recv_at else 0.0,
             })
 
-        if only_important or overrides:
-            matches.sort(key=lambda m: (m["_rank"], m["score"], m["_ts"]), reverse=True)
+        if only_important or overrides or sender_affinity or vip_senders or focus_topics:
+            matches.sort(key=lambda m: (m["_rank"], m["_learned"], m["score"], m["_ts"]), reverse=True)
 
         trimmed = matches[:limit]
         for item in trimmed:
             item.pop("_rank", None)
+            item.pop("_learned", None)
             item.pop("_ts", None)
         return trimmed
 
@@ -708,8 +855,11 @@ class EmailIndexService:
         exclude_keywords: list[str] | None = None,
         priority_overrides: dict[str, str] | None = None,
         user_name_override: str | None = None,
+        vip_senders: list[str] | None = None,
+        focus_topics: list[str] | None = None,
+        sender_affinity: dict[str, float] | None = None,
     ) -> dict[str, Any]:
-        """Hybrid search combining PostgreSQL metadata/date filters + pgvector semantic similarity."""
+        """Hybrid search combining PostgreSQL metadata/date filters + pgvector semantic similarity + adaptive signals."""
         if not self.is_available() or not user_email:
             return {"matches": [], "older_available": False, "indexed_count": 0}
 
@@ -726,7 +876,6 @@ class EmailIndexService:
             )
             params.extend([s_pat, s_pat])
 
-        # Exclusions
         for ex_sender in exclude_senders or []:
             if ex_sender and ex_sender.strip():
                 pat = f"%{ex_sender.strip().lower()}%"
@@ -776,7 +925,6 @@ class EmailIndexService:
 
                     if query_vec and clean_topic:
                         kw_pat = f"%{clean_topic.lower()}%"
-                        # Combine exact keyword/subject match boost + semantic similarity
                         cur.execute(
                             f"""
                             SELECT gmail_message_id, thread_id, sender_name, sender_email, subject,
@@ -827,6 +975,19 @@ class EmailIndexService:
                         )
                     rows = cur.fetchall()
 
+            topic_boosts: dict[str, float] = {}
+            mem = self.memory_service
+            if rows and mem and mem.is_available() and hasattr(mem, "get_topic_similarity_scores"):
+                try:
+                    candidate_texts = [f"{r[4] or ''} {r[9] or ''}".strip() for r in rows]
+                    scores = mem.get_topic_similarity_scores(user_email, candidate_texts)
+                    topic_boosts = {
+                        str(rows[idx][0]): float(scores[idx])
+                        for idx in range(min(len(rows), len(scores)))
+                    }
+                except Exception:
+                    topic_boosts = {}
+
             matches = self._evaluate_index_matches(
                 rows,
                 user_email=user_email,
@@ -834,6 +995,10 @@ class EmailIndexService:
                 limit=limit,
                 priority_overrides=priority_overrides,
                 user_name_override=user_name_override,
+                vip_senders=vip_senders,
+                focus_topics=focus_topics,
+                sender_affinity=sender_affinity,
+                topic_boosts=topic_boosts,
             )
 
             return {

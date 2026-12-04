@@ -25,11 +25,12 @@ except ImportError:
     HAS_POSTGRES = False
     logger.warning("psycopg2 or pgvector not installed. PostgreSQL features disabled.")
 
-_ALLOWED_VECTOR_TABLES = frozenset({"chat_memories", "email_index"})
+_ALLOWED_VECTOR_TABLES = frozenset({"chat_memories", "email_index", "user_importance_exemplars"})
 _ALLOWED_VECTOR_COLUMNS = frozenset({"embedding"})
 _ALLOWED_VECTOR_INDEXES = frozenset({
     "idx_chat_memories_embedding_hnsw",
     "idx_email_index_embedding_hnsw",
+    "idx_user_exemplars_embedding_hnsw",
 })
 
 _POOLS: dict[str, Any] = {}

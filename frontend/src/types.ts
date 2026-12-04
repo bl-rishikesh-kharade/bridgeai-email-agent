@@ -64,11 +64,24 @@ export type UserPreferenceRule = {
 export type UserProfile = {
   preferred_style?: string | null;
   focus_topics?: string | null;
+  vip_senders?: string | null;
+  importance_rubric?: string | null;
+};
+
+export type LearnedSender = {
+  sender_email: string;
+  display_name?: string | null;
+  sent_count: number;
+  chat_focus_count: number;
+  skip_count?: number;
+  affinity_score: number;
 };
 
 export type UserPreferences = {
   rules: UserPreferenceRule[];
   profile: UserProfile;
+  default_rubric?: string;
+  learned_senders?: LearnedSender[];
 };
 
 export type ThemeMode = "system" | "light" | "dark";

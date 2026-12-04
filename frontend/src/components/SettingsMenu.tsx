@@ -25,6 +25,7 @@ interface SettingsMenuProps {
   onSyncNow?: () => void;
   onClearMemory?: () => Promise<boolean>;
   onSwitchAccount?: () => void;
+  onOpenPreferences?: () => void;
   placement?: "top" | "bottom";
 }
 
@@ -55,6 +56,7 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({
   onSyncNow,
   onClearMemory,
   onSwitchAccount,
+  onOpenPreferences,
   placement = "bottom",
 }) => {
   const [open, setOpen] = useState(false);
@@ -133,7 +135,7 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({
       });
       if (response.ok) {
         const data = (await response.json()) as UserPreferences;
-        setPreferences({ rules: data.rules || [], profile: data.profile || {} });
+        setPreferences(data);
       }
     } catch {
       // Ignore transient errors
@@ -142,7 +144,15 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({
 
   const rules = preferences?.rules || [];
   const profile = preferences?.profile;
-  const hasPersonalization = Boolean(rules.length > 0 || profile?.preferred_style || profile?.focus_topics);
+  const learnedCount = preferences?.learned_senders?.length || 0;
+  const hasPersonalization = Boolean(
+    rules.length > 0 ||
+      profile?.preferred_style ||
+      profile?.focus_topics ||
+      profile?.vip_senders ||
+      profile?.importance_rubric ||
+      learnedCount > 0
+  );
 
   return (
     <div className="settings-menu-wrap" ref={containerRef}>
@@ -201,7 +211,7 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({
           {email && (
             <div className="settings-section settings-divider">
               <div className="settings-section-header">
-                <span>Learned Preferences</span>
+                <span>Importance &amp; Rules</span>
                 {hasPersonalization && (
                   <button
                     type="button"
@@ -218,14 +228,24 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({
                 <div className="preference-empty-note">Loading…</div>
               ) : hasPersonalization ? (
                 <div className="preference-list">
-                  {profile?.preferred_style && (
+                  {profile?.vip_senders && (
                     <div className="preference-profile-note">
-                      <strong>Style:</strong> {profile.preferred_style}
+                      <strong>VIPs:</strong> {profile.vip_senders}
                     </div>
                   )}
                   {profile?.focus_topics && (
                     <div className="preference-profile-note">
                       <strong>Focus:</strong> {profile.focus_topics}
+                    </div>
+                  )}
+                  {profile?.preferred_style && (
+                    <div className="preference-profile-note">
+                      <strong>Style:</strong> {profile.preferred_style}
+                    </div>
+                  )}
+                  {learnedCount > 0 && (
+                    <div className="preference-profile-note">
+                      <strong>Learned contacts:</strong> {learnedCount} from chat &amp; replies
                     </div>
                   )}
                   {rules.length > 0 && (
@@ -253,8 +273,21 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({
                 </div>
               ) : (
                 <div className="preference-empty-note">
-                  Ask BridgeAI to skip senders or set reply style anytime.
+                  Using global importance rubric. Customize VIPs, topics, or exclusions anytime.
                 </div>
+              )}
+
+              {onOpenPreferences && (
+                <button
+                  type="button"
+                  className="settings-action-button"
+                  onClick={() => {
+                    setOpen(false);
+                    onOpenPreferences();
+                  }}
+                >
+                  <span>Edit importance &amp; rules</span>
+                </button>
               )}
             </div>
           )}

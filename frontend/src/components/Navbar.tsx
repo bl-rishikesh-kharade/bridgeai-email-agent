@@ -1,5 +1,5 @@
 import React from "react";
-import { Mail, Plus, RefreshCw } from "lucide-react";
+import { Mail, Plus, RefreshCw, SlidersHorizontal } from "lucide-react";
 import type { SyncStatus, ThemeMode } from "../types";
 import { SettingsMenu } from "./SettingsMenu";
 
@@ -12,6 +12,8 @@ interface NavbarProps {
   resolvedTheme: "light" | "dark";
   syncStatus: SyncStatus | null;
   syncing: boolean;
+  preferencesOpen: boolean;
+  onTogglePreferences: () => void;
   onChangeTheme: (mode: ThemeMode) => void;
   onSyncNow: () => void;
   onClearMemory: () => Promise<boolean>;
@@ -28,6 +30,8 @@ export const Navbar: React.FC<NavbarProps> = ({
   resolvedTheme,
   syncStatus,
   syncing,
+  preferencesOpen,
+  onTogglePreferences,
   onChangeTheme,
   onSyncNow,
   onClearMemory,
@@ -86,6 +90,18 @@ export const Navbar: React.FC<NavbarProps> = ({
           <span className="nav-label">New chat</span>
         </button>
 
+        <button
+          className={`nav-action-button rules-toggle-button ${preferencesOpen ? "is-open" : ""}`}
+          type="button"
+          onClick={onTogglePreferences}
+          aria-label="Importance rubric and rules"
+          aria-expanded={preferencesOpen}
+          title="Importance Rubric & Rules"
+        >
+          <SlidersHorizontal size={14} />
+          <span className="nav-label">Rules</span>
+        </button>
+
         <SettingsMenu
           themeMode={themeMode}
           resolvedTheme={resolvedTheme}
@@ -98,6 +114,7 @@ export const Navbar: React.FC<NavbarProps> = ({
           onSyncNow={onSyncNow}
           onClearMemory={onClearMemory}
           onSwitchAccount={onSwitchAccount}
+          onOpenPreferences={onTogglePreferences}
           placement="bottom"
         />
       </div>
