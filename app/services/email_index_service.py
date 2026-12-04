@@ -13,9 +13,10 @@ from app.core.config import settings
 from app.core.crypto import decrypt_json, encrypt_json
 from app.core.database import (
     HAS_POSTGRES,
+    ensure_hnsw_index,
     ensure_vector_dimension,
     execute_values,
-    open_pg_connection,
+    pg_connection,
 )
 from app.core.embeddings import (
     EMBEDDING_DIM,
@@ -24,9 +25,12 @@ from app.core.embeddings import (
     generate_embeddings_batch as shared_generate_embeddings_batch,
 )
 from app.core.logger import log_event, logger
+from app.schemas.email import Email
+from app.services.email_signals import EmailSignalEngine, PRIORITY_RANKS
 from app.services.email_summary import extract_clean_summary, extract_meeting_url
 
 _BOILERPLATE_SUBJ_PREFIX = re.compile(r"^(?:(?:re|fw|fwd)\s*:\s*)+", re.IGNORECASE)
+_INDEX_SIGNAL_ENGINE = EmailSignalEngine()
 
 
 def _empty_sync_state() -> dict[str, Any]:
@@ -97,7 +101,7 @@ class EmailIndexService:
         return self._client
 
     def _get_connection(self):
-        return open_pg_connection(self.database_url)
+        return pg_connection(self.database_url)
 
     def _ensure_schema(self) -> None:
         try:
@@ -152,6 +156,7 @@ class EmailIndexService:
                             to_dim=EMBEDDING_DIM,
                         )
                 conn.commit()
+                ensure_hnsw_index(conn, "email_index", "idx_email_index_embedding_hnsw")
             self._initialized = True
             log_event("email_index.schema.initialized", embedding_model=EMBEDDING_MODEL)
         except Exception as exc:
@@ -612,6 +617,83 @@ class EmailIndexService:
             logger.debug("On-demand catchup skipped: %s", exc)
             return 0
 
+    @staticmethod
+    def _evaluate_index_matches(
+        rows: list[tuple[Any, ...]],
+        *,
+        user_email: str = "user",
+        only_important: bool = False,
+        limit: int = 15,
+        priority_overrides: dict[str, str] | None = None,
+        user_name_override: str | None = None,
+    ) -> list[dict[str, Any]]:
+        overrides = {k.strip().casefold(): v for k, v in (priority_overrides or {}).items() if k and k.strip()}
+        matches: list[dict[str, Any]] = []
+        safe_receiver = (user_email or "").strip() or "user"
+
+        for r in rows:
+            mid, tid, s_name, s_email, subj, recv_at, labels_raw, is_unread, has_meet, summary, topic_kw, score = r
+            labels = list(labels_raw or [])
+            sender_full = f"{s_name or ''} {s_email or ''}".strip() or "unknown"
+            subj_str = (subj or "").strip() or "(no subject)"
+            summ_str = summary or ""
+
+            temp_email = Email(
+                id=str(mid),
+                provider_message_id=str(mid),
+                sender=(s_email or "").strip() or sender_full,
+                receiver=safe_receiver,
+                subject=subj_str,
+                body=summ_str,
+                is_read=not bool(is_unread),
+                labels=labels,
+                received_at=recv_at,
+            )
+            signal = _INDEX_SIGNAL_ENGINE.evaluate_email(
+                temp_email,
+                user_name_override=user_name_override if user_name_override is not None else "",
+            )
+            priority = signal.priority
+            is_imp = signal.is_important or ("IMPORTANT" in labels and priority not in ("Low",))
+
+            if overrides:
+                sender_cf = sender_full.casefold()
+                subj_cf = subj_str.casefold()
+                for pattern, forced_prio in overrides.items():
+                    if pattern in sender_cf or pattern in subj_cf:
+                        priority = forced_prio  # type: ignore[assignment]
+                        is_imp = forced_prio in ("Critical", "High")
+
+            if only_important and not is_imp:
+                continue
+
+            matches.append({
+                "gmail_message_id": mid,
+                "thread_id": tid,
+                "sender_name": s_name,
+                "sender_email": s_email,
+                "subject": subj,
+                "received_at": recv_at.isoformat() if recv_at else None,
+                "labels": labels,
+                "is_unread": bool(is_unread),
+                "has_meeting_link": bool(has_meet),
+                "compact_summary": summary,
+                "topic_keywords": topic_kw,
+                "priority": priority,
+                "score": round(float(score), 3),
+                "_rank": PRIORITY_RANKS.get(priority, 1),
+                "_ts": recv_at.timestamp() if recv_at else 0.0,
+            })
+
+        if only_important or overrides:
+            matches.sort(key=lambda m: (m["_rank"], m["score"], m["_ts"]), reverse=True)
+
+        trimmed = matches[:limit]
+        for item in trimmed:
+            item.pop("_rank", None)
+            item.pop("_ts", None)
+        return trimmed
+
     def search_index(
         self,
         user_email: str,
@@ -619,16 +701,23 @@ class EmailIndexService:
         topic_query: str | None = None,
         sender: str | None = None,
         days_back: int | None = None,
+        unread_only: bool = False,
+        only_important: bool = False,
         limit: int = 15,
         exclude_senders: list[str] | None = None,
         exclude_keywords: list[str] | None = None,
+        priority_overrides: dict[str, str] | None = None,
+        user_name_override: str | None = None,
     ) -> dict[str, Any]:
-        """Hybrid search combining PostgreSQL sender/keyword/date filters + pgvector semantic similarity."""
+        """Hybrid search combining PostgreSQL metadata/date filters + pgvector semantic similarity."""
         if not self.is_available() or not user_email:
             return {"matches": [], "older_available": False, "indexed_count": 0}
 
         where_clauses = ["user_email = %s"]
         params: list[Any] = [user_email]
+
+        if unread_only:
+            where_clauses.append("is_unread = TRUE")
 
         if sender and sender.strip():
             s_pat = f"%{sender.strip().lower()}%"
@@ -668,6 +757,8 @@ class EmailIndexService:
             vecs = self.generate_embeddings_batch([clean_topic], is_query=True)
             query_vec = vecs[0] if vecs else None
 
+        sql_limit = min(max(limit * 4, 40), 160) if (only_important or priority_overrides) else limit
+
         try:
             with self._get_connection() as conn:
                 with conn.cursor() as cur:
@@ -704,7 +795,7 @@ class EmailIndexService:
                             ORDER BY score DESC, received_at DESC NULLS LAST
                             LIMIT %s;
                             """,
-                            [kw_pat, query_vec, *params, *date_params, kw_pat, query_vec, limit],
+                            [kw_pat, query_vec, *params, *date_params, kw_pat, query_vec, sql_limit],
                         )
                     elif clean_topic:
                         kw_pat = f"%{clean_topic.lower()}%"
@@ -719,7 +810,7 @@ class EmailIndexService:
                             ORDER BY received_at DESC NULLS LAST
                             LIMIT %s;
                             """,
-                            [*params, *date_params, kw_pat, limit],
+                            [*params, *date_params, kw_pat, sql_limit],
                         )
                     else:
                         cur.execute(
@@ -732,26 +823,18 @@ class EmailIndexService:
                             ORDER BY received_at DESC NULLS LAST
                             LIMIT %s;
                             """,
-                            [*params, *date_params, limit],
+                            [*params, *date_params, sql_limit],
                         )
                     rows = cur.fetchall()
 
-            matches = []
-            for r in rows:
-                matches.append({
-                    "gmail_message_id": r[0],
-                    "thread_id": r[1],
-                    "sender_name": r[2],
-                    "sender_email": r[3],
-                    "subject": r[4],
-                    "received_at": r[5].isoformat() if r[5] else None,
-                    "labels": r[6] or [],
-                    "is_unread": bool(r[7]),
-                    "has_meeting_link": bool(r[8]),
-                    "compact_summary": r[9],
-                    "topic_keywords": r[10],
-                    "score": round(float(r[11]), 3),
-                })
+            matches = self._evaluate_index_matches(
+                rows,
+                user_email=user_email,
+                only_important=only_important,
+                limit=limit,
+                priority_overrides=priority_overrides,
+                user_name_override=user_name_override,
+            )
 
             return {
                 "matches": matches,

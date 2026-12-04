@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Check,
   Eraser,
@@ -9,8 +9,9 @@ import {
   RefreshCw,
   Settings,
   Sun,
+  X,
 } from "lucide-react";
-import type { SyncStatus, ThemeMode } from "../types";
+import type { SyncStatus, ThemeMode, UserPreferenceRule, UserPreferences } from "../types";
 
 interface SettingsMenuProps {
   themeMode: ThemeMode;
@@ -33,6 +34,15 @@ const THEME_OPTIONS: Array<{ value: ThemeMode; label: string; icon: "system" | "
   { value: "dark", label: "Dark", icon: "dark" },
 ];
 
+function formatRuleLabel(rule: UserPreferenceRule): string {
+  if (rule.rule_type === "exclude_sender") return `Skip sender: ${rule.target_pattern}`;
+  if (rule.rule_type === "exclude_keyword") return `Skip topic: ${rule.target_pattern}`;
+  if (rule.rule_type === "priority_override") {
+    return `${rule.target_pattern} → ${rule.priority_level || "Low"}`;
+  }
+  return rule.target_pattern;
+}
+
 export const SettingsMenu: React.FC<SettingsMenuProps> = ({
   themeMode,
   resolvedTheme,
@@ -50,7 +60,31 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({
   const [open, setOpen] = useState(false);
   const [clearingMemory, setClearingMemory] = useState(false);
   const [memoryCleared, setMemoryCleared] = useState(false);
+  const [preferences, setPreferences] = useState<UserPreferences | null>(null);
+  const [loadingPrefs, setLoadingPrefs] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
+
+  const loadPreferences = useCallback(async () => {
+    if (!email) return;
+    setLoadingPrefs(true);
+    try {
+      const response = await fetch("/agent/preferences", { cache: "no-store" });
+      if (response.ok) {
+        const data = (await response.json()) as UserPreferences;
+        setPreferences(data);
+      }
+    } catch {
+      // Non-critical preferences fetch
+    } finally {
+      setLoadingPrefs(false);
+    }
+  }, [email]);
+
+  useEffect(() => {
+    if (open && email) {
+      void loadPreferences();
+    }
+  }, [open, email, loadPreferences]);
 
   useEffect(() => {
     if (!open) return;
@@ -85,6 +119,30 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({
       window.setTimeout(() => setMemoryCleared(false), 2200);
     }
   }
+
+  async function handleDeleteRule(rule?: UserPreferenceRule) {
+    try {
+      const params = new URLSearchParams();
+      if (rule) {
+        params.set("rule_type", rule.rule_type);
+        params.set("target_pattern", rule.target_pattern);
+      }
+      const query = params.toString();
+      const response = await fetch(`/agent/preferences/rules${query ? `?${query}` : ""}`, {
+        method: "DELETE",
+      });
+      if (response.ok) {
+        const data = (await response.json()) as UserPreferences;
+        setPreferences({ rules: data.rules || [], profile: data.profile || {} });
+      }
+    } catch {
+      // Ignore transient errors
+    }
+  }
+
+  const rules = preferences?.rules || [];
+  const profile = preferences?.profile;
+  const hasPersonalization = Boolean(rules.length > 0 || profile?.preferred_style || profile?.focus_topics);
 
   return (
     <div className="settings-menu-wrap" ref={containerRef}>
@@ -139,6 +197,67 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({
               })}
             </div>
           </div>
+
+          {email && (
+            <div className="settings-section settings-divider">
+              <div className="settings-section-header">
+                <span>Learned Preferences</span>
+                {hasPersonalization && (
+                  <button
+                    type="button"
+                    className="settings-clear-link"
+                    onClick={() => void handleDeleteRule()}
+                    disabled={busy}
+                  >
+                    Reset all
+                  </button>
+                )}
+              </div>
+
+              {loadingPrefs && !preferences ? (
+                <div className="preference-empty-note">Loading…</div>
+              ) : hasPersonalization ? (
+                <div className="preference-list">
+                  {profile?.preferred_style && (
+                    <div className="preference-profile-note">
+                      <strong>Style:</strong> {profile.preferred_style}
+                    </div>
+                  )}
+                  {profile?.focus_topics && (
+                    <div className="preference-profile-note">
+                      <strong>Focus:</strong> {profile.focus_topics}
+                    </div>
+                  )}
+                  {rules.length > 0 && (
+                    <div className="preference-chips">
+                      {rules.map((rule) => (
+                        <span
+                          key={`${rule.rule_type}:${rule.target_pattern}`}
+                          className="preference-chip"
+                          title={formatRuleLabel(rule)}
+                        >
+                          <span className="preference-chip-text">{formatRuleLabel(rule)}</span>
+                          <button
+                            type="button"
+                            className="preference-chip-remove"
+                            onClick={() => void handleDeleteRule(rule)}
+                            aria-label={`Remove rule ${rule.target_pattern}`}
+                            title="Remove rule"
+                          >
+                            <X size={11} />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="preference-empty-note">
+                  Ask BridgeAI to skip senders or set reply style anytime.
+                </div>
+              )}
+            </div>
+          )}
 
           {onSyncNow && (
             <div className="settings-section settings-divider">

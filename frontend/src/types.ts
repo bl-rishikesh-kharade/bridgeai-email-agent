@@ -50,6 +50,25 @@ export type Message = {
   emailOptions?: ChatEmailOption[];
   suggestedChoices?: SuggestedChoice[];
   referencedEmailIds?: string[];
+  isError?: boolean;
+  retryPrompt?: string;
+  retryFilterId?: "important_unread";
+};
+
+export type UserPreferenceRule = {
+  rule_type: "exclude_sender" | "exclude_keyword" | "priority_override";
+  target_pattern: string;
+  priority_level?: "Critical" | "High" | "Medium" | "Low" | null;
+};
+
+export type UserProfile = {
+  preferred_style?: string | null;
+  focus_topics?: string | null;
+};
+
+export type UserPreferences = {
+  rules: UserPreferenceRule[];
+  profile: UserProfile;
 };
 
 export type ThemeMode = "system" | "light" | "dark";

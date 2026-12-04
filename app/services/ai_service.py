@@ -14,6 +14,7 @@ from app.prompts.analyze_email_prompt import build_analyze_email_prompt
 class AgentToolCall:
     name: str
     arguments: dict
+    call_id: str | None = None
 
 
 @dataclass(frozen=True)

@@ -9,6 +9,7 @@ import {
   Lock,
   Mail,
   RefreshCw,
+  RotateCcw,
   Search,
   Send,
   ShieldCheck,
@@ -164,6 +165,8 @@ function App() {
     themeMode === "system" ? (systemDark ? "dark" : "light") : themeMode;
 
   const chatBodyRef = useRef<HTMLDivElement>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const userAbortedRef = useRef(false);
 
   useEffect(() => {
     if (!window.matchMedia) return;
@@ -420,6 +423,12 @@ function App() {
     }
   }
 
+  function stopGenerating() {
+    if (!abortControllerRef.current) return;
+    userAbortedRef.current = true;
+    abortControllerRef.current.abort();
+  }
+
   async function submitMessage(text: string, filterId?: "important_unread") {
     const clean = text.trim();
     if (!clean || busy) return;
@@ -449,7 +458,17 @@ function App() {
     setBusy(true);
 
     const abortController = new AbortController();
+    abortControllerRef.current = abortController;
+    userAbortedRef.current = false;
     const timeoutId = window.setTimeout(() => abortController.abort(), 45000);
+
+    let browserTimezone: string | undefined;
+    try {
+      browserTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    } catch {
+      browserTimezone = undefined;
+    }
+    const tzOffsetMinutes = -new Date().getTimezoneOffset();
 
     try {
       const response = await fetch("/agent/chat", {
@@ -460,6 +479,8 @@ function App() {
           filter_id: filterId,
           context_email_ids: contextEmailIds,
           history: historyPayload,
+          timezone: browserTimezone,
+          tz_offset_minutes: tzOffsetMinutes,
         }),
         signal: abortController.signal,
       });
@@ -497,7 +518,25 @@ function App() {
       ]);
     } catch (caught) {
       clearTimeout(timeoutId);
-      const isTimeout = caught instanceof Error && caught.name === "AbortError";
+      const wasStopped = userAbortedRef.current;
+      const isTimeout = !wasStopped && caught instanceof Error && caught.name === "AbortError";
+
+      if (wasStopped) {
+        setMessages((current) => [
+          ...current,
+          {
+            id: createId(),
+            role: "assistant",
+            text: "Stopped generating.",
+            time: new Date(),
+            isError: true,
+            retryPrompt: clean,
+            retryFilterId: filterId,
+          },
+        ]);
+        return;
+      }
+
       const message = isTimeout
         ? "The request took longer than expected. Please try again."
         : caught instanceof Error
@@ -511,16 +550,21 @@ function App() {
           role: "assistant",
           text: isTimeout
             ? filterId === "important_unread"
-              ? "The request timed out while fetching from Gmail. Please tap **Unread important** to retry."
-              : "The request timed out waiting for the AI response. Please try again."
+              ? "The request timed out while fetching from Gmail. Tap Retry below to try again."
+              : "The request timed out waiting for the AI response. Tap Retry below to try again."
             : message.includes("504")
-            ? "The server timed out while processing your request. Please try again."
-            : "I couldn't complete that request right now. Please try again.",
+            ? "The server timed out while processing your request. Tap Retry below to try again."
+            : "I couldn't complete that request right now. Tap Retry below to try again.",
           time: new Date(),
+          isError: true,
+          retryPrompt: clean,
+          retryFilterId: filterId,
         },
       ]);
     } finally {
       clearTimeout(timeoutId);
+      abortControllerRef.current = null;
+      userAbortedRef.current = false;
       setBusy(false);
     }
   }
@@ -804,6 +848,20 @@ function App() {
                               )}
                             </button>
                           )}
+
+                          {message.role === "assistant" && message.isError && message.retryPrompt && (
+                            <button
+                              type="button"
+                              className="retry-message-button"
+                              disabled={busy}
+                              onClick={() => void submitMessage(message.retryPrompt!, message.retryFilterId)}
+                              title="Retry last request"
+                              aria-label="Retry last request"
+                            >
+                              <RotateCcw size={11} />
+                              <span>Retry</span>
+                            </button>
+                          )}
                         </div>
                       </div>
                     </article>
@@ -845,6 +903,7 @@ function App() {
                   error={error}
                   onDraftChange={setDraft}
                   onSubmitMessage={(text, filterId) => void submitMessage(text, filterId)}
+                  onStop={stopGenerating}
                 />
               </div>
             </>

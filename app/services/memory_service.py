@@ -5,13 +5,15 @@ across sessions without hardcoded queries.
 """
 
 from concurrent.futures import ThreadPoolExecutor
+import re
 from typing import Any
 
 from app.core.config import settings
 from app.core.database import (
     HAS_POSTGRES,
+    ensure_hnsw_index,
     ensure_vector_dimension,
-    open_pg_connection,
+    pg_connection,
     psycopg2,  # re-exported for test patching compatibility
 )
 from app.core.embeddings import (
@@ -22,9 +24,27 @@ from app.core.embeddings import (
 )
 from app.core.logger import log_event, logger
 
+VALID_RULE_TYPES = frozenset({"exclude_sender", "exclude_keyword", "priority_override"})
+VALID_PRIORITY_LEVELS = frozenset({"Critical", "High", "Medium", "Low"})
+MAX_RULES_PER_USER = 25
+MAX_PATTERN_LENGTH = 80
+MAX_STYLE_LENGTH = 80
+MAX_FOCUS_LENGTH = 300
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f<>]+")
+
+
+def sanitize_preference_text(value: str | None, max_len: int) -> str:
+    """Strip control/markup characters and cap length for prompt-safe adaptive preferences."""
+    if not value:
+        return ""
+    cleaned = _CONTROL_CHARS_RE.sub(" ", str(value))
+    cleaned = cleaned.replace("[[", "").replace("]]", "")
+    cleaned = " ".join(cleaned.split()).strip()
+    return cleaned[:max_len]
+
 
 class MemoryService:
-    """Manages conversational memory persistence and semantic vector retrieval in PostgreSQL."""
+    """Manages conversational memory, adaptive user profile/rules, and pgvector retrieval."""
 
     def __init__(self, database_url: str | None = None):
         self.database_url = database_url if database_url is not None else settings.database_url
@@ -43,7 +63,10 @@ class MemoryService:
         return self._client
 
     def _get_connection(self):
-        return open_pg_connection(self.database_url)
+        return pg_connection(
+            self.database_url,
+            connect_fn=getattr(psycopg2, "connect", None) if psycopg2 is not None else None,
+        )
 
     def _ensure_schema(self) -> None:
         """Create extension, tables, indexes, and migrate vector column dimension if needed."""
@@ -75,6 +98,13 @@ class MemoryService:
                             created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
                         );
                         CREATE INDEX IF NOT EXISTS idx_user_rules_email ON user_email_rules(user_email);
+
+                        CREATE TABLE IF NOT EXISTS user_profiles (
+                            user_email VARCHAR(255) PRIMARY KEY,
+                            preferred_style VARCHAR(120) DEFAULT NULL,
+                            focus_topics TEXT DEFAULT NULL,
+                            updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+                        );
                         """
                     )
                     previous_type = ensure_vector_dimension(cur, "chat_memories", EMBEDDING_DIM)
@@ -85,10 +115,72 @@ class MemoryService:
                             to_dim=EMBEDDING_DIM,
                         )
                 conn.commit()
+                ensure_hnsw_index(conn, "chat_memories", "idx_chat_memories_embedding_hnsw")
             self._initialized = True
             log_event("memory.schema.initialized", database="neon_pgvector", embedding_model=EMBEDDING_MODEL)
         except Exception as exc:
             logger.warning("Could not initialize memory schema in PostgreSQL: %s", exc)
+
+    def get_user_profile(self, user_email: str) -> dict[str, str | None]:
+        """Return bounded adaptive profile slots (preferred communication style & focus topics)."""
+        if not self.database_url or not HAS_POSTGRES or not user_email:
+            return {"preferred_style": None, "focus_topics": None}
+        try:
+            with self._get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT preferred_style, focus_topics
+                        FROM user_profiles
+                        WHERE user_email = %s;
+                        """,
+                        (user_email,),
+                    )
+                    row = cur.fetchone()
+            if not row:
+                return {"preferred_style": None, "focus_topics": None}
+            return {
+                "preferred_style": sanitize_preference_text(row[0], MAX_STYLE_LENGTH) or None,
+                "focus_topics": sanitize_preference_text(row[1], MAX_FOCUS_LENGTH) or None,
+            }
+        except Exception as exc:
+            logger.debug("Could not fetch user profile: %s", exc)
+            return {"preferred_style": None, "focus_topics": None}
+
+    def upsert_user_profile(
+        self,
+        user_email: str,
+        *,
+        preferred_style: str | None = None,
+        focus_topics: str | None = None,
+    ) -> bool:
+        """Persist bounded user preference slots without modifying immutable core rules."""
+        if not self.database_url or not HAS_POSTGRES or not user_email:
+            return False
+        clean_style = sanitize_preference_text(preferred_style, MAX_STYLE_LENGTH) or None if preferred_style is not None else None
+        clean_focus = sanitize_preference_text(focus_topics, MAX_FOCUS_LENGTH) or None if focus_topics is not None else None
+        if clean_style is None and clean_focus is None:
+            return False
+        try:
+            with self._get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO user_profiles (user_email, preferred_style, focus_topics, updated_at)
+                        VALUES (%s, %s, %s, CURRENT_TIMESTAMP)
+                        ON CONFLICT (user_email) DO UPDATE SET
+                            preferred_style = COALESCE(EXCLUDED.preferred_style, user_profiles.preferred_style),
+                            focus_topics = COALESCE(EXCLUDED.focus_topics, user_profiles.focus_topics),
+                            updated_at = CURRENT_TIMESTAMP;
+                        """,
+                        (user_email, clean_style, clean_focus),
+                    )
+                conn.commit()
+            log_event("memory.profile.updated", user_email=user_email)
+            return True
+        except Exception as exc:
+            logger.warning("Failed to update user profile in PostgreSQL: %s", exc)
+            return False
 
     def get_user_rules(self, user_email: str) -> list[dict[str, Any]]:
         """Retrieve dynamic custom email rules for a specific user from PostgreSQL."""
@@ -122,10 +214,16 @@ class MemoryService:
         target_pattern: str,
         priority_level: str | None = None,
     ) -> bool:
-        """Add or update an adaptive email rule for a user."""
+        """Add or update a bounded, validated adaptive email rule for a user."""
         if not self.database_url or not HAS_POSTGRES or not user_email or not target_pattern:
             return False
-        clean_target = target_pattern.strip().lower()
+        if rule_type not in VALID_RULE_TYPES:
+            return False
+        if priority_level is not None and priority_level not in VALID_PRIORITY_LEVELS:
+            return False
+        clean_target = sanitize_preference_text(target_pattern, MAX_PATTERN_LENGTH).lower()
+        if not clean_target:
+            return False
         try:
             with self._get_connection() as conn:
                 with conn.cursor() as cur:
@@ -135,6 +233,18 @@ class MemoryService:
                         WHERE user_email = %s AND rule_type = %s AND LOWER(target_pattern) = %s;
                         """,
                         (user_email, rule_type, clean_target),
+                    )
+                    cur.execute(
+                        """
+                        DELETE FROM user_email_rules
+                        WHERE id IN (
+                            SELECT id FROM user_email_rules
+                            WHERE user_email = %s
+                            ORDER BY id DESC
+                            OFFSET %s
+                        );
+                        """,
+                        (user_email, MAX_RULES_PER_USER - 1),
                     )
                     cur.execute(
                         """
@@ -149,6 +259,63 @@ class MemoryService:
         except Exception as exc:
             logger.warning("Failed to save user rule in PostgreSQL: %s", exc)
             return False
+
+    def delete_user_rule(
+        self,
+        user_email: str,
+        *,
+        rule_type: str | None = None,
+        target_pattern: str | None = None,
+    ) -> int:
+        """Delete a matching adaptive email rule for a user."""
+        if not self.database_url or not HAS_POSTGRES or not user_email or not target_pattern:
+            return 0
+        clean_target = sanitize_preference_text(target_pattern, MAX_PATTERN_LENGTH).lower()
+        if not clean_target:
+            return 0
+        try:
+            with self._get_connection() as conn:
+                with conn.cursor() as cur:
+                    if rule_type:
+                        cur.execute(
+                            """
+                            DELETE FROM user_email_rules
+                            WHERE user_email = %s AND rule_type = %s AND LOWER(target_pattern) = %s;
+                            """,
+                            (user_email, rule_type, clean_target),
+                        )
+                    else:
+                        cur.execute(
+                            """
+                            DELETE FROM user_email_rules
+                            WHERE user_email = %s AND LOWER(target_pattern) = %s;
+                            """,
+                            (user_email, clean_target),
+                        )
+                    deleted = int(cur.rowcount or 0)
+                conn.commit()
+            log_event("memory.rule.deleted", user_email=user_email, target=clean_target, deleted=deleted)
+            return deleted
+        except Exception as exc:
+            logger.warning("Failed to delete user rule in PostgreSQL: %s", exc)
+            return 0
+
+    def clear_user_rules(self, user_email: str) -> int:
+        """Remove all adaptive email rules and profile preferences for a user."""
+        if not self.database_url or not HAS_POSTGRES or not user_email:
+            return 0
+        try:
+            with self._get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("DELETE FROM user_email_rules WHERE user_email = %s;", (user_email,))
+                    deleted = int(cur.rowcount or 0)
+                    cur.execute("DELETE FROM user_profiles WHERE user_email = %s;", (user_email,))
+                conn.commit()
+            log_event("memory.rules.cleared", user_email=user_email, deleted_count=deleted)
+            return deleted
+        except Exception as exc:
+            logger.warning("Failed to clear user rules for %s: %s", user_email, exc)
+            return 0
 
     def generate_embedding(self, text: str, *, is_query: bool = False) -> list[float] | None:
         """Generate a 384-dimensional local embedding vector using FastEmbed (BAAI/bge-small-en-v1.5)."""

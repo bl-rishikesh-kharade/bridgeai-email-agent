@@ -24,6 +24,7 @@ dependencies = [
   "groq",
   "fastembed",
   "cryptography",
+  "tzdata",
 ]
 
 [project.optional-dependencies]

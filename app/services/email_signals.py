@@ -88,7 +88,8 @@ class EmailSignalEngine:
     def evaluate_email(self, email: Email, *, user_name_override: str | None = None) -> EmailSignalMatch:
         """Evaluate a single email against baseline priority heuristics and user mentions."""
         config = self.load_config()
-        user_name = str(user_name_override or config.get("user_name", "")).strip().casefold()
+        raw_user_name = config.get("user_name", "") if user_name_override is None else user_name_override
+        user_name = str(raw_user_name or "").strip().casefold()
         rules = config.get("priority_rules") or {}
 
         subject = email.subject.casefold()
@@ -136,6 +137,7 @@ class EmailSignalEngine:
         exclude_senders: list[str] | None = None,
         exclude_keywords: list[str] | None = None,
         priority_overrides: dict[str, str] | None = None,
+        user_name_override: str | None = None,
     ) -> list[tuple[Email, PriorityLevel]]:
         """Filter emails by importance signals and sort them by Priority (Critical first)."""
         exclude_sender_terms = [t.strip().casefold() for t in (exclude_senders or []) if t.strip()]
@@ -155,7 +157,7 @@ class EmailSignalEngine:
                 continue
             filtered_emails.append(email)
 
-        evaluated = [self.evaluate_email(email) for email in filtered_emails]
+        evaluated = [self.evaluate_email(email, user_name_override=user_name_override) for email in filtered_emails]
 
         # Apply custom priority overrides (e.g. forced Low priority for chitkara)
         if overrides:

@@ -45,6 +45,8 @@ def build_router(chat_service, email_provider, oauth_manager=None):
                 "selected_email_id": request.selected_email_id,
                 "context_email_ids": request.context_email_ids,
                 "history": [turn.model_dump() for turn in request.history],
+                "timezone": request.timezone,
+                "tz_offset_minutes": request.tz_offset_minutes,
                 "email_provider": active_provider,
                 "user_email": user_email,
             })
@@ -109,5 +111,54 @@ def build_router(chat_service, email_provider, oauth_manager=None):
         mem_service = getattr(chat_service, "memory_service", None)
         cleared = mem_service.clear_memories(user_email) if mem_service else 0
         return {"success": True, "cleared_count": cleared}
+
+    @router.get("/preferences")
+    def get_preferences(http_request: Request, http_response: Response):
+        _, user_email = resolve_session_account(
+            request=http_request,
+            response=http_response,
+            oauth_manager=oauth_manager,
+            fallback_provider=email_provider,
+        )
+        mem_service = getattr(chat_service, "memory_service", None)
+        rules = mem_service.get_user_rules(user_email) if mem_service else []
+        profile = (
+            mem_service.get_user_profile(user_email)
+            if mem_service and hasattr(mem_service, "get_user_profile")
+            else {"preferred_style": None, "focus_topics": None}
+        )
+        return {"rules": rules, "profile": profile}
+
+    @router.delete("/preferences/rules")
+    def delete_preference_rules(
+        http_request: Request,
+        http_response: Response,
+        rule_type: str | None = None,
+        target_pattern: str | None = None,
+    ):
+        _, user_email = resolve_session_account(
+            request=http_request,
+            response=http_response,
+            oauth_manager=oauth_manager,
+            fallback_provider=email_provider,
+        )
+        mem_service = getattr(chat_service, "memory_service", None)
+        deleted = 0
+        if mem_service:
+            if target_pattern:
+                deleted = mem_service.delete_user_rule(
+                    user_email,
+                    rule_type=rule_type,
+                    target_pattern=target_pattern,
+                )
+            else:
+                deleted = mem_service.clear_user_rules(user_email)
+        rules = mem_service.get_user_rules(user_email) if mem_service else []
+        profile = (
+            mem_service.get_user_profile(user_email)
+            if mem_service and hasattr(mem_service, "get_user_profile")
+            else {"preferred_style": None, "focus_topics": None}
+        )
+        return {"success": True, "deleted_count": deleted, "rules": rules, "profile": profile}
 
     return router

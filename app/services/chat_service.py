@@ -1,6 +1,7 @@
 """Coordinate conversational chat turns with Groq/Gemini models and Python email tools."""
 
 from functools import wraps
+import json
 import logging
 import re
 from time import perf_counter
@@ -28,16 +29,6 @@ QUICK_ACTION_TOOL_CALLS = {
     "important_unread": ("filter_unread_emails", {"filter_id": "important_unread"}),
 }
 
-_PREFERENCE_PHRASES = (
-    "not important",
-    "don't include",
-    "dont include",
-    "ignore",
-    "skip",
-    "low priority",
-)
-_PREFERENCE_RULE_PATTERN = re.compile(r"(?:from|emails? from|regarding)\s+([a-zA-Z0-9_\-\.]+)", re.IGNORECASE)
-_PREFERENCE_STOPWORDS = frozenset({"me", "my", "you", "the", "an", "a", "all", "any"})
 _CHOICES_PATTERN = re.compile(r"\[\[\s*CHOICES\s*:\s*(.*?)\s*\]\]", re.IGNORECASE | re.DOTALL)
 _CARD_LIST_LINE_PATTERN = re.compile(r"^(\d+[\.\)]|[\*\-•])\s+")
 
@@ -81,68 +72,49 @@ class ChatService:
         memory_service=None,
         max_tool_calls: int = MAX_TOOL_CALLS,
     ):
-        self.toolset = EmailAgentTools(email_provider, analyzer=analyzer)
-        self.model_turn = model_turn
         self.memory_service = memory_service if memory_service is not None else default_memory_service
+        self.toolset = EmailAgentTools(email_provider, analyzer=analyzer, memory_service=self.memory_service)
+        self.model_turn = model_turn
         self.max_tool_calls = max_tool_calls
 
-    def _detect_and_save_preference_rule(
+    def _load_user_context(
         self,
         user_email: str,
         raw_msg: str,
-        existing_rules: list[dict[str, Any]],
-    ) -> list[dict[str, Any]]:
-        if not self.memory_service or not raw_msg:
-            return existing_rules
-        low_msg = raw_msg.lower()
-        if not any(phrase in low_msg for phrase in _PREFERENCE_PHRASES):
-            return existing_rules
-        match = _PREFERENCE_RULE_PATTERN.search(raw_msg)
-        if not match:
-            return existing_rules
-        extracted_target = match.group(1).strip()
-        if extracted_target.lower() in _PREFERENCE_STOPWORDS:
-            return existing_rules
-        try:
-            self.memory_service.save_user_rule(
-                user_email=user_email,
-                rule_type="priority_override",
-                target_pattern=extracted_target,
-                priority_level="Low",
-            )
-            return self.memory_service.get_user_rules(user_email)
-        except Exception as exc:
-            logger.debug("Auto rule save failed: %s", exc)
-            return existing_rules
-
-    def _load_user_context(self, user_email: str, raw_msg: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
         if not self.memory_service:
-            return [], []
+            return [], [], {}
         user_rules: list[dict[str, Any]] = []
+        user_profile: dict[str, Any] = {}
         memories: list[dict[str, Any]] = []
         try:
             user_rules = self.memory_service.get_user_rules(user_email)
         except Exception as exc:
             logger.debug("User rules retrieval skipped: %s", exc)
+        if hasattr(self.memory_service, "get_user_profile"):
+            try:
+                user_profile = self.memory_service.get_user_profile(user_email) or {}
+            except Exception as exc:
+                logger.debug("User profile retrieval skipped: %s", exc)
         if raw_msg:
             try:
                 memories = self.memory_service.retrieve_relevant_memories(user_email, raw_msg, limit=3)
             except Exception as exc:
                 logger.debug("Memory retrieval skipped: %s", exc)
-            user_rules = self._detect_and_save_preference_rule(user_email, raw_msg, user_rules)
-        return memories, user_rules
+        return memories, user_rules, user_profile
 
     def handle_request(self, request: dict[str, Any]) -> dict[str, Any]:
         """Process one message; the temporary request context is discarded afterward."""
         raw_msg = (request.get("message") or "").strip()
         user_email = request.get("user_email") or "default_user@bridgeai.local"
-        memories, user_rules = self._load_user_context(user_email, raw_msg)
+        memories, user_rules, user_profile = self._load_user_context(user_email, raw_msg)
 
         enriched_request = {
             **request,
             "user_email": user_email,
             "memories": memories,
             "user_rules": user_rules,
+            "user_profile": user_profile,
         }
         request_context = _observe_step("prepare_request", self._prepare_request)(enriched_request)
 
@@ -299,13 +271,53 @@ class ChatService:
             }
         return {"response": "I couldn't complete that request right now. Please try again.", "tool_calls": []}
 
+    @staticmethod
+    def _normalize_messages_for_gemini(messages: list[Any]) -> list[Any]:
+        """Ensure any OpenAI-style dict messages are converted to google.genai types.Content."""
+        normalized: list[Any] = []
+        for msg in messages:
+            if not isinstance(msg, dict):
+                normalized.append(msg)
+                continue
+            role = msg.get("role")
+            if role == "assistant":
+                parts: list[Any] = []
+                if msg.get("content"):
+                    parts.append(types.Part.from_text(text=str(msg["content"])))
+                for tc in msg.get("tool_calls") or []:
+                    fn = tc.get("function") or {}
+                    raw_args = fn.get("arguments") or "{}"
+                    try:
+                        parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                    except Exception:
+                        parsed_args = {}
+                    parts.append(types.Part.from_function_call(name=fn.get("name", "tool"), args=parsed_args))
+                if parts:
+                    normalized.append(types.Content(role="model", parts=parts))
+            elif role == "tool":
+                normalized.append(
+                    types.Content(
+                        role="user",
+                        parts=[types.Part.from_text(text=f"Tool result: {msg.get('content', '')}")],
+                    )
+                )
+            else:
+                text = str(msg.get("content") or "")
+                if text:
+                    normalized.append(types.Content(role="user", parts=[types.Part.from_text(text=text)]))
+        return normalized
+
     def _ask_model(self, request_context: dict[str, Any]) -> dict[str, Any]:
         enabled = request_context.get("tool_call_count", 0) < self.max_tool_calls
         instruction = build_agent_system_prompt(
             current_email_id=request_context.get("current_email_id"),
             selected_email_id=request_context.get("selected_email_id"),
             context_email_ids=request_context.get("referenced_email_ids") or request_context.get("context_email_ids"),
+            timezone_name=request_context.get("timezone"),
+            tz_offset_minutes=request_context.get("tz_offset_minutes"),
             memories=request_context.get("memories"),
+            user_profile=request_context.get("user_profile"),
+            user_rules=request_context.get("user_rules"),
         )
         turn = None
         is_custom_mock = self.model_turn != gemini_agent_turn
@@ -322,8 +334,13 @@ class ChatService:
 
         if turn is None:
             try:
+                gemini_messages = (
+                    request_context.get("messages", [])
+                    if is_custom_mock
+                    else self._normalize_messages_for_gemini(request_context.get("messages", []))
+                )
                 turn = self.model_turn(
-                    request_context.get("messages", []),
+                    gemini_messages,
                     TOOL_DECLARATIONS,
                     instruction,
                     tools_enabled=enabled,
@@ -385,36 +402,43 @@ class ChatService:
             outcome = self.toolset.execute(call.name, call.arguments, request_context)
             if "error" in outcome.data:
                 err = outcome.data.get("error", "")
-                auth_expired = (err == "authorization_expired")
-                if auth_expired:
+                if err in (
+                    "authorization_expired",
+                    "The requested operation is temporarily unavailable. Please try again.",
+                ):
+                    auth_expired = err == "authorization_expired"
                     error_msg = (
                         "Your Google session has expired. Redirecting you to connect your Google account..."
+                        if auth_expired
+                        else "I couldn't reach Gmail right now due to a temporary network issue. Please try sending your message again in a moment."
                     )
-                else:
-                    error_msg = (
-                        "I couldn't reach Gmail right now due to a temporary network issue. "
-                        "Please try sending your message again in a moment."
-                    )
-                return {
-                    "messages": messages,
-                    "tool_calls": [],
-                    "response": error_msg,
-                    "email_results": results,
-                    "email_reviews": reviews,
-                    "referenced_email_ids": referenced_ids,
-                    "knowledge_older_available": older_available,
-                    "current_email_id": current_id,
-                    "used_recent_window": used_recent_window,
-                    "auth_required": auth_expired,
-                }
+                    return {
+                        "messages": messages,
+                        "tool_calls": [],
+                        "response": error_msg,
+                        "email_results": results,
+                        "email_reviews": reviews,
+                        "referenced_email_ids": referenced_ids,
+                        "knowledge_older_available": older_available,
+                        "current_email_id": current_id,
+                        "used_recent_window": used_recent_window,
+                        "auth_required": auth_expired,
+                    }
             count += 1
             used_recent_window = used_recent_window or outcome.used_recent_window
             if outcome.data.get("matched_ids"):
                 referenced_ids = list(outcome.data.get("matched_ids") or [])
                 older_available = older_available or bool(outcome.data.get("older_available"))
-            messages.append(types.Content(role="user", parts=[types.Part.from_function_response(
-                name=call.name, response=outcome.data,
-            )]))
+            if call.call_id:
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call.call_id,
+                    "content": json.dumps(outcome.data, default=str),
+                })
+            else:
+                messages.append(types.Content(role="user", parts=[types.Part.from_function_response(
+                    name=call.name, response=outcome.data,
+                )]))
             if outcome.emails or outcome.clear_current_email:
                 results = outcome.emails
                 reviews = outcome.reviews
@@ -439,6 +463,8 @@ class ChatService:
             "current_email_id": current_id,
             "clear_current_email": clear_current,
             "used_recent_window": used_recent_window,
+            "user_rules": request_context.get("user_rules", []),
+            "user_profile": request_context.get("user_profile", {}),
         }
 
 

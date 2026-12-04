@@ -19,6 +19,8 @@ class AgentChatRequest(BaseModel):
     selected_email_id: str | None = Field(default=None, max_length=256)
     context_email_ids: list[str] = Field(default_factory=list, max_length=50)
     history: list[ChatHistoryTurn] = Field(default_factory=list, max_length=20)
+    timezone: str | None = Field(default=None, max_length=64)
+    tz_offset_minutes: int | None = Field(default=None, ge=-840, le=840)
 
 
 class ChatEmailOption(BaseModel):

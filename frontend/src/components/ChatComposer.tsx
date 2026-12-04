@@ -1,6 +1,6 @@
 import React, { useEffect, useRef } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
-import { ArrowUp, Inbox, ListChecks, ShieldCheck, Sparkles } from "lucide-react";
+import { ArrowUp, Inbox, ListChecks, ShieldCheck, Sparkles, Square } from "lucide-react";
 
 interface ChatComposerProps {
   draft: string;
@@ -9,6 +9,7 @@ interface ChatComposerProps {
   centered?: boolean;
   onDraftChange: (value: string) => void;
   onSubmitMessage: (text: string, filterId?: "important_unread") => void;
+  onStop?: () => void;
 }
 
 const DOCKED_SHORTCUTS: Array<{
@@ -42,6 +43,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
   centered = false,
   onDraftChange,
   onSubmitMessage,
+  onStop,
 }) => {
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
@@ -115,15 +117,27 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
           disabled={busy}
           aria-label="Message your Email Agent"
         />
-        <button
-          className="send-button"
-          type="submit"
-          disabled={busy || !draft.trim()}
-          title="Send message (Enter)"
-          aria-label="Send message"
-        >
-          <ArrowUp size={16} strokeWidth={2.2} />
-        </button>
+        {busy && onStop ? (
+          <button
+            className="send-button stop-button"
+            type="button"
+            onClick={onStop}
+            title="Stop generating"
+            aria-label="Stop generating"
+          >
+            <Square size={13} fill="currentColor" strokeWidth={2} />
+          </button>
+        ) : (
+          <button
+            className="send-button"
+            type="submit"
+            disabled={busy || !draft.trim()}
+            title="Send message (Enter)"
+            aria-label="Send message"
+          >
+            <ArrowUp size={16} strokeWidth={2.2} />
+          </button>
+        )}
       </div>
 
       {!centered && (

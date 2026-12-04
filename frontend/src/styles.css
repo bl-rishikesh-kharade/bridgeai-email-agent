@@ -420,7 +420,9 @@ p {
 
 .settings-popover {
   position: absolute;
-  width: min(296px, calc(100vw - 24px));
+  width: min(308px, calc(100vw - 24px));
+  max-height: min(76vh, 540px);
+  overflow-y: auto;
   padding: 14px;
   border: 1px solid var(--line);
   border-radius: 14px;
@@ -563,6 +565,85 @@ p {
 .settings-action-button:disabled {
   opacity: 0.55;
   cursor: wait;
+}
+
+.settings-clear-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent-text);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.settings-clear-link:hover:not(:disabled) {
+  text-decoration: underline;
+}
+
+.preference-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.preference-profile-note {
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--line-soft);
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.preference-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.preference-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 3px 6px 3px 8px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent-text);
+  font-size: 11px;
+  font-weight: 550;
+}
+
+.preference-chip-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.preference-chip-remove {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--accent-text);
+  cursor: pointer;
+}
+
+.preference-chip-remove:hover {
+  background: var(--accent-border);
+}
+
+.preference-empty-note {
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.45;
 }
 
 /* ==========================================================================
@@ -892,6 +973,32 @@ p {
   color: var(--accent-text);
   background: var(--accent-soft);
   border-color: var(--accent-border);
+}
+
+.retry-message-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border: 1px solid var(--accent-border);
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.retry-message-button:hover:not(:disabled) {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+
+.retry-message-button:disabled {
+  opacity: 0.55;
+  cursor: wait;
 }
 
 .scroll-bottom-button {
@@ -1576,6 +1683,17 @@ p {
   color: var(--send-idle-ink);
   background: var(--send-idle-bg);
   cursor: default;
+}
+
+.stop-button {
+  background: var(--ink);
+  color: var(--surface);
+}
+
+.stop-button:hover:not(:disabled) {
+  background: var(--danger-accent);
+  color: #ffffff;
+  box-shadow: none;
 }
 
 .composer-foot {

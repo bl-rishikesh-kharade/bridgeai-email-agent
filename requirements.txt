@@ -13,3 +13,4 @@ pgvector
 groq
 fastembed
 cryptography
+tzdata
