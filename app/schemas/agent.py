@@ -63,16 +63,3 @@ class MarkEmailsReadResponse(BaseModel):
     marked_count: int
     marked_ids: list[str] = Field(default_factory=list)
 
-
-class UpdatePreferencesRequest(BaseModel):
-    preferred_style: str | None = Field(default=None, max_length=80)
-    focus_topics: str | None = Field(default=None, max_length=300)
-    vip_senders: str | None = Field(default=None, max_length=400)
-    importance_rubric: str | None = Field(default=None, max_length=600)
-
-
-class AddPreferenceRuleRequest(BaseModel):
-    rule_type: Literal["exclude_sender", "exclude_keyword", "priority_override"]
-    target_pattern: str = Field(min_length=1, max_length=80)
-    priority_level: Literal["Critical", "High", "Medium", "Low"] | None = None
-

@@ -17,6 +17,7 @@ import {
   Zap,
 } from "lucide-react";
 import Markdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 
 import type {
   AuthStatus,
@@ -31,7 +32,6 @@ import { SettingsMenu } from "./components/SettingsMenu";
 import { EmailCard } from "./components/EmailCard";
 import { EmailActionToolbar } from "./components/EmailActionToolbar";
 import { ChatComposer } from "./components/ChatComposer";
-import { PreferencesDrawer } from "./components/PreferencesDrawer";
 
 const SESSION_STORAGE_KEY = "bridgeai_active_chat";
 const THEME_STORAGE_KEY = "bridgeai_theme";
@@ -158,7 +158,6 @@ function App() {
   const [selectedEmailIds, setSelectedEmailIds] = useState<Set<string>>(new Set());
   const [markedReadIds, setMarkedReadIds] = useState<Set<string>>(new Set());
   const [markingRead, setMarkingRead] = useState(false);
-  const [preferencesOpen, setPreferencesOpen] = useState(false);
 
   const [themeMode, setThemeMode] = useState<ThemeMode>(loadThemeMode);
   const [systemDark, setSystemDark] = useState<boolean>(getSystemPrefersDark);
@@ -362,7 +361,6 @@ function App() {
       setSyncStatus(null);
       setSelectedEmailIds(new Set());
       setMarkedReadIds(new Set());
-      setPreferencesOpen(false);
       setAuth(data);
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "The Google account could not be disconnected.");
@@ -686,8 +684,6 @@ function App() {
         resolvedTheme={resolvedTheme}
         syncStatus={syncStatus}
         syncing={syncing}
-        preferencesOpen={preferencesOpen}
-        onTogglePreferences={() => setPreferencesOpen((prev) => !prev)}
         onChangeTheme={setThemeMode}
         onSyncNow={() => void triggerSyncNow()}
         onClearMemory={handleClearMemory}
@@ -766,7 +762,7 @@ function App() {
                         <div className={`message-bubble ${message.role}`}>
                           {message.role === "assistant" ? (
                             <div className="markdown-content">
-                              <Markdown>{message.text}</Markdown>
+                              <Markdown remarkPlugins={[remarkGfm]}>{message.text}</Markdown>
                             </div>
                           ) : (
                             message.text
@@ -886,7 +882,9 @@ function App() {
                     </div>
                   )}
                 </div>
+              </div>
 
+              <div className="composer-dock-wrap">
                 {showScrollDown && (
                   <button
                     type="button"
@@ -899,9 +897,7 @@ function App() {
                     <span>Latest</span>
                   </button>
                 )}
-              </div>
 
-              <div className="composer-dock-wrap">
                 <ChatComposer
                   draft={draft}
                   busy={busy}
@@ -915,13 +911,6 @@ function App() {
           )}
         </section>
       </main>
-
-      <PreferencesDrawer
-        isOpen={preferencesOpen}
-        onClose={() => setPreferencesOpen(false)}
-        email={auth.email}
-        busy={busy}
-      />
     </div>
   );
 }

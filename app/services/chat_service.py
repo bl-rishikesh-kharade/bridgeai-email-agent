@@ -81,23 +81,12 @@ class ChatService:
         self,
         user_email: str,
         raw_msg: str,
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any], dict[str, float], list[dict[str, Any]]]:
+    ) -> tuple[list[dict[str, Any]], dict[str, float], list[dict[str, Any]]]:
         if not self.memory_service:
-            return [], [], {}, {}, []
-        user_rules: list[dict[str, Any]] = []
-        user_profile: dict[str, Any] = {}
+            return [], {}, []
         memories: list[dict[str, Any]] = []
         sender_affinity: dict[str, float] = {}
         top_engaged_senders: list[dict[str, Any]] = []
-        try:
-            user_rules = self.memory_service.get_user_rules(user_email)
-        except Exception as exc:
-            logger.debug("User rules retrieval skipped: %s", exc)
-        if hasattr(self.memory_service, "get_user_profile"):
-            try:
-                user_profile = self.memory_service.get_user_profile(user_email) or {}
-            except Exception as exc:
-                logger.debug("User profile retrieval skipped: %s", exc)
         if hasattr(self.memory_service, "get_sender_affinity_map"):
             try:
                 sender_affinity = self.memory_service.get_sender_affinity_map(user_email) or {}
@@ -113,13 +102,13 @@ class ChatService:
                 memories = self.memory_service.retrieve_relevant_memories(user_email, raw_msg, limit=3)
             except Exception as exc:
                 logger.debug("Memory retrieval skipped: %s", exc)
-        return memories, user_rules, user_profile, sender_affinity, top_engaged_senders
+        return memories, sender_affinity, top_engaged_senders
 
     def handle_request(self, request: dict[str, Any]) -> dict[str, Any]:
         """Process one message; the temporary request context is discarded afterward."""
         raw_msg = (request.get("message") or "").strip()
         user_email = request.get("user_email") or "default_user@bridgeai.local"
-        memories, user_rules, user_profile, sender_affinity, top_engaged_senders = self._load_user_context(
+        memories, sender_affinity, top_engaged_senders = self._load_user_context(
             user_email, raw_msg
         )
 
@@ -127,8 +116,6 @@ class ChatService:
             **request,
             "user_email": user_email,
             "memories": memories,
-            "user_rules": user_rules,
-            "user_profile": user_profile,
             "sender_affinity": sender_affinity,
             "top_engaged_senders": top_engaged_senders,
         }
@@ -332,8 +319,6 @@ class ChatService:
             timezone_name=request_context.get("timezone"),
             tz_offset_minutes=request_context.get("tz_offset_minutes"),
             memories=request_context.get("memories"),
-            user_profile=request_context.get("user_profile"),
-            user_rules=request_context.get("user_rules"),
             top_engaged_senders=request_context.get("top_engaged_senders"),
         )
         turn = None
@@ -480,8 +465,6 @@ class ChatService:
             "current_email_id": current_id,
             "clear_current_email": clear_current,
             "used_recent_window": used_recent_window,
-            "user_rules": request_context.get("user_rules", []),
-            "user_profile": request_context.get("user_profile", {}),
         }
 
 

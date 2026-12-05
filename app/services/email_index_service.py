@@ -26,14 +26,30 @@ from app.core.embeddings import (
 )
 from app.core.logger import log_event, logger
 from app.schemas.email import Email
-from app.services.email_signals import EmailSignalEngine, PRIORITY_RANKS, extract_sender_address
+from app.services.email_ranker import (
+    PRIORITY_RANKS,
+    deduplicate_automated_results,
+    evaluate_email_importance,
+    extract_sender_address,
+    is_automated_sender,
+)
 from app.services.email_summary import extract_clean_summary, extract_meeting_url
-from app.services.memory_service import memory_service as default_memory_service, parse_preference_tokens
+from app.services.memory_service import memory_service as default_memory_service
 
 _BOILERPLATE_SUBJ_PREFIX = re.compile(r"^(?:(?:re|fw|fwd)\s*:\s*)+", re.IGNORECASE)
 _BULK_ADDR_RE = re.compile(r"(no[-_.]?reply|newsletter|marketing|promo|digest|updates@|notifications@)", re.IGNORECASE)
 _UNSUBSCRIBE_RE = re.compile(r"\b(unsubscribe|opt[\s-]?out|view in browser|manage preferences)\b", re.IGNORECASE)
-_INDEX_SIGNAL_ENGINE = EmailSignalEngine()
+
+
+def _build_whole_word_regex(query: str) -> str:
+    """Build a PostgreSQL POSIX case-insensitive (~*) whole-word regex so 'hr' does not match 'greythr'."""
+    tokens = [t for t in query.strip().split() if t]
+    if not tokens:
+        return ""
+    joined = r"\s+".join(re.escape(tok) for tok in tokens)
+    prefix = r"\m" if tokens[0][0].isalnum() else ""
+    suffix = r"\M" if tokens[-1][-1].isalnum() else ""
+    return f"{prefix}{joined}{suffix}"
 
 
 def _empty_sync_state() -> dict[str, Any]:
@@ -480,7 +496,6 @@ class EmailIndexService:
         *,
         exclude_senders: list[str] | None = None,
         exclude_keywords: list[str] | None = None,
-        vip_senders: list[str] | None = None,
         sender_affinity: dict[str, float] | None = None,
     ) -> bool:
         """Smart Ingest Gatekeeper: filter bulk noise and muted senders before storing/embedding in DB."""
@@ -496,10 +511,8 @@ class EmailIndexService:
         if any(pat.lower() in text_blob for pat in (exclude_keywords or []) if pat and pat.strip()):
             return False
 
-        # Never skip starred, Gmail-important, VIP, or positively engaged contacts
-        if "STARRED" in labels or "IMPORTANT" in labels:
-            return True
-        if any(vip.lower() in sender_raw for vip in (vip_senders or []) if vip and vip.strip()):
+        # Never skip starred or positively engaged contacts
+        if "STARRED" in labels:
             return True
         aff_map = sender_affinity or {}
         if aff_map.get(sender_addr, 0.0) > 0.0:
@@ -519,19 +532,9 @@ class EmailIndexService:
         if not emails:
             return [], 0
         mem = self.memory_service
-        exclude_senders: list[str] = []
-        exclude_keywords: list[str] = []
-        vip_senders: list[str] = []
         sender_affinity: dict[str, float] = {}
         if mem and mem.is_available():
             try:
-                for r in mem.get_user_rules(user_email):
-                    if r.get("rule_type") == "exclude_sender" and r.get("target_pattern"):
-                        exclude_senders.append(r["target_pattern"])
-                    elif r.get("rule_type") == "exclude_keyword" and r.get("target_pattern"):
-                        exclude_keywords.append(r["target_pattern"])
-                profile = mem.get_user_profile(user_email)
-                vip_senders = parse_preference_tokens(profile.get("vip_senders"))
                 sender_affinity = mem.get_sender_affinity_map(user_email)
             except Exception:
                 pass
@@ -548,13 +551,7 @@ class EmailIndexService:
                 if rcpt and rcpt != user_lower and "@" in rcpt:
                     interaction_events.append({"sender_email": rcpt, "sent_delta": 1})
 
-            if self.should_ingest_email(
-                em,
-                exclude_senders=exclude_senders,
-                exclude_keywords=exclude_keywords,
-                vip_senders=vip_senders,
-                sender_affinity=sender_affinity,
-            ):
+            if self.should_ingest_email(em, sender_affinity=sender_affinity):
                 kept.append(em)
             else:
                 skipped += 1
@@ -747,7 +744,10 @@ class EmailIndexService:
             emails = provider.list_emails(min(limit, 50), query=gmail_q, include_spam_trash=False)
             if not emails:
                 return 0
-            return self.index_emails(user_email, emails)
+            kept, _ = self._filter_emails_for_ingest(user_email, emails)
+            if not kept:
+                return 0
+            return self.index_emails(user_email, kept)
         except Exception as exc:
             logger.debug("On-demand catchup skipped: %s", exc)
             return 0
@@ -759,14 +759,10 @@ class EmailIndexService:
         user_email: str = "user",
         only_important: bool = False,
         limit: int = 15,
-        priority_overrides: dict[str, str] | None = None,
         user_name_override: str | None = None,
-        vip_senders: list[str] | None = None,
-        focus_topics: list[str] | None = None,
         sender_affinity: dict[str, float] | None = None,
         topic_boosts: dict[str, float] | None = None,
     ) -> list[dict[str, Any]]:
-        overrides = {k.strip().casefold(): v for k, v in (priority_overrides or {}).items() if k and k.strip()}
         matches: list[dict[str, Any]] = []
         safe_receiver = (user_email or "").strip() or "user"
         boosts = topic_boosts or {}
@@ -789,24 +785,14 @@ class EmailIndexService:
                 labels=labels,
                 received_at=recv_at,
             )
-            signal = _INDEX_SIGNAL_ENGINE.evaluate_email(
+            signal = evaluate_email_importance(
                 temp_email,
                 user_name_override=user_name_override if user_name_override is not None else "",
-                vip_senders=vip_senders,
-                focus_topics=focus_topics,
                 sender_affinity=sender_affinity,
                 topic_boost=float(boosts.get(str(mid), 0.0)),
             )
             priority = signal.priority
-            is_imp = signal.is_important or ("IMPORTANT" in labels and priority not in ("Low",))
-
-            if overrides:
-                sender_cf = sender_full.casefold()
-                subj_cf = subj_str.casefold()
-                for pattern, forced_prio in overrides.items():
-                    if pattern in sender_cf or pattern in subj_cf:
-                        priority = forced_prio  # type: ignore[assignment]
-                        is_imp = forced_prio in ("Critical", "High")
+            is_imp = signal.is_important
 
             if only_important and not is_imp:
                 continue
@@ -822,22 +808,31 @@ class EmailIndexService:
                 "labels": labels,
                 "is_unread": bool(is_unread),
                 "has_meeting_link": bool(has_meet),
+                "is_automated": is_automated_sender(s_email or sender_full),
                 "compact_summary": summary,
                 "topic_keywords": topic_kw,
                 "priority": priority,
                 "score": round(float(score) + max(0.0, 0.2 * signal.affinity_score), 3),
                 "_rank": PRIORITY_RANKS.get(priority, 1),
                 "_learned": learned_score,
+                "_is_human": 1 if signal.is_human else 0,
                 "_ts": recv_at.timestamp() if recv_at else 0.0,
             })
 
-        if only_important or overrides or sender_affinity or vip_senders or focus_topics:
-            matches.sort(key=lambda m: (m["_rank"], m["_learned"], m["score"], m["_ts"]), reverse=True)
+        if only_important:
+            matches.sort(
+                key=lambda m: (m["_is_human"], m["_rank"], m["_learned"], m["_ts"]),
+                reverse=True,
+            )
+            trimmed = matches[:limit]
+        else:
+            matches.sort(key=lambda m: (m["_ts"], m["score"]), reverse=True)
+            trimmed = deduplicate_automated_results(matches, limit)
 
-        trimmed = matches[:limit]
         for item in trimmed:
             item.pop("_rank", None)
             item.pop("_learned", None)
+            item.pop("_is_human", None)
             item.pop("_ts", None)
         return trimmed
 
@@ -850,13 +845,10 @@ class EmailIndexService:
         days_back: int | None = None,
         unread_only: bool = False,
         only_important: bool = False,
-        limit: int = 15,
+        limit: int = 25,
         exclude_senders: list[str] | None = None,
         exclude_keywords: list[str] | None = None,
-        priority_overrides: dict[str, str] | None = None,
         user_name_override: str | None = None,
-        vip_senders: list[str] | None = None,
-        focus_topics: list[str] | None = None,
         sender_affinity: dict[str, float] | None = None,
     ) -> dict[str, Any]:
         """Hybrid search combining PostgreSQL metadata/date filters + pgvector semantic similarity + adaptive signals."""
@@ -906,7 +898,8 @@ class EmailIndexService:
             vecs = self.generate_embeddings_batch([clean_topic], is_query=True)
             query_vec = vecs[0] if vecs else None
 
-        sql_limit = min(max(limit * 4, 40), 160) if (only_important or priority_overrides) else limit
+        sql_limit = min(max(limit * 4, 80), 200)
+        word_rx = _build_whole_word_regex(clean_topic) if clean_topic else ""
 
         try:
             with self._get_connection() as conn:
@@ -923,30 +916,28 @@ class EmailIndexService:
                         )
                         older_available = bool(cur.fetchone()[0])
 
-                    if query_vec and clean_topic:
-                        kw_pat = f"%{clean_topic.lower()}%"
+                    if query_vec and word_rx:
                         cur.execute(
                             f"""
                             SELECT gmail_message_id, thread_id, sender_name, sender_email, subject,
                                    received_at, labels, is_unread, has_meeting_link,
                                    compact_summary, topic_keywords,
                                    CASE
-                                       WHEN LOWER(COALESCE(subject, '') || ' ' || COALESCE(compact_summary, '') || ' ' || COALESCE(topic_keywords, '')) LIKE %s THEN 0.35
+                                       WHEN (COALESCE(subject, '') || ' ' || COALESCE(compact_summary, '') || ' ' || COALESCE(topic_keywords, '')) ~* %s THEN 0.25
                                        ELSE 0.0
                                    END + COALESCE(1 - (embedding <=> %s::vector), 0.0) AS score
                             FROM email_index
                             WHERE {base_where}{date_clause}
                               AND (
-                                  LOWER(COALESCE(subject, '') || ' ' || COALESCE(compact_summary, '') || ' ' || COALESCE(topic_keywords, '')) LIKE %s
-                                  OR (embedding IS NOT NULL AND (1 - (embedding <=> %s::vector)) >= 0.42)
+                                  (COALESCE(subject, '') || ' ' || COALESCE(compact_summary, '') || ' ' || COALESCE(topic_keywords, '')) ~* %s
+                                  OR (embedding IS NOT NULL AND (1 - (embedding <=> %s::vector)) >= 0.25)
                               )
                             ORDER BY score DESC, received_at DESC NULLS LAST
                             LIMIT %s;
                             """,
-                            [kw_pat, query_vec, *params, *date_params, kw_pat, query_vec, sql_limit],
+                            [word_rx, query_vec, *params, *date_params, word_rx, query_vec, sql_limit],
                         )
-                    elif clean_topic:
-                        kw_pat = f"%{clean_topic.lower()}%"
+                    elif word_rx:
                         cur.execute(
                             f"""
                             SELECT gmail_message_id, thread_id, sender_name, sender_email, subject,
@@ -954,11 +945,11 @@ class EmailIndexService:
                                    compact_summary, topic_keywords, 1.0 AS score
                             FROM email_index
                             WHERE {base_where}{date_clause}
-                              AND LOWER(COALESCE(subject, '') || ' ' || COALESCE(compact_summary, '') || ' ' || COALESCE(topic_keywords, '')) LIKE %s
+                              AND (COALESCE(subject, '') || ' ' || COALESCE(compact_summary, '') || ' ' || COALESCE(topic_keywords, '')) ~* %s
                             ORDER BY received_at DESC NULLS LAST
                             LIMIT %s;
                             """,
-                            [*params, *date_params, kw_pat, sql_limit],
+                            [*params, *date_params, word_rx, sql_limit],
                         )
                     else:
                         cur.execute(
@@ -993,10 +984,7 @@ class EmailIndexService:
                 user_email=user_email,
                 only_important=only_important,
                 limit=limit,
-                priority_overrides=priority_overrides,
                 user_name_override=user_name_override,
-                vip_senders=vip_senders,
-                focus_topics=focus_topics,
                 sender_affinity=sender_affinity,
                 topic_boosts=topic_boosts,
             )

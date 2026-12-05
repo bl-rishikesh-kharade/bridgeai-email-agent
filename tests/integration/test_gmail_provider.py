@@ -124,7 +124,7 @@ def test_list_follows_next_page_token():
     assert messages.calls == [None, "next"]
 
 
-def test_important_unread_filter_uses_gmail_system_labels():
+def test_unread_filter_uses_unread_label_without_gmail_important():
     class QueryMessages(Messages):
         def __init__(self):
             self.labels = None
@@ -134,8 +134,12 @@ def test_important_unread_filter_uses_gmail_system_labels():
             return Request({"messages": []})
 
     messages = QueryMessages()
-    GmailEmailProvider(Service(messages)).list_filtered_emails("important_unread")
-    assert messages.labels == ["UNREAD", "IMPORTANT"]
+    provider = GmailEmailProvider(Service(messages))
+    provider.list_filtered_emails("unread")
+    assert messages.labels == ["UNREAD"]
+
+    with pytest.raises(ValueError):
+        provider.list_filtered_emails("important_unread")
 
 
 def test_search_emails_builds_sender_or_full_text_search():

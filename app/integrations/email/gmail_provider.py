@@ -19,7 +19,6 @@ class GmailAuthorizationError(GmailProviderError):
 
 class GmailEmailProvider:
     FILTER_LABEL_IDS = {
-        "important_unread": ["UNREAD", "IMPORTANT"],
         "unread": ["UNREAD"],
         "inbox": ["INBOX"],
         "sent": ["SENT"],
@@ -27,7 +26,6 @@ class GmailEmailProvider:
         "spam": ["SPAM"],
         "trash": ["TRASH"],
         "starred": ["STARRED"],
-        "important": ["IMPORTANT"],
         "promotions": ["CATEGORY_PROMOTIONS"],
         "social": ["CATEGORY_SOCIAL"],
         "updates": ["CATEGORY_UPDATES"],
@@ -281,12 +279,7 @@ class GmailEmailProvider:
             labels = self.FILTER_LABEL_IDS[filter_id] or None
             need_spam_trash = include_spam_trash or filter_id in {"spam", "trash", "all"}
             return self.list_emails(limit, label_ids=labels, include_spam_trash=need_spam_trash)
-        if filter_id == "important_unread_last_48_hours":
-            return self.list_emails(
-                limit, query=self.RECENT_QUERY,
-                label_ids=self.FILTER_LABEL_IDS["important_unread"],
-            )
-        if filter_id == "unread_last_48_hours":
+        if filter_id in {"unread_last_48_hours", "important_unread_last_48_hours"}:
             return self.list_emails(
                 limit, query=self.RECENT_QUERY,
                 label_ids=self.FILTER_LABEL_IDS["unread"],
@@ -294,12 +287,11 @@ class GmailEmailProvider:
         raise ValueError("Unsupported email filter.")
 
     def has_more_filtered_emails(self, filter_id: str, threshold: int = 100) -> bool:
-        base_filter = "unread" if "unread" in filter_id and "important" not in filter_id else "important_unread"
-        if base_filter not in self.FILTER_LABEL_IDS or threshold < 1:
+        if "unread" not in filter_id or threshold < 1:
             raise ValueError("Unsupported email filter or threshold.")
         try:
             result = self._gmail.users().messages().list(
-                userId="me", labelIds=self.FILTER_LABEL_IDS[base_filter], maxResults=threshold + 1,
+                userId="me", labelIds=self.FILTER_LABEL_IDS["unread"], maxResults=threshold + 1,
             ).execute()
             return len(result.get("messages", [])) > threshold
         except GmailProviderError:
