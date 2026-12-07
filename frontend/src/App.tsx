@@ -26,7 +26,7 @@ import type {
   SyncStatus,
   ThemeMode,
 } from "./types";
-import { BridgeLabzMark } from "./components/BridgeLabzMark";
+import { BrandLogo } from "./components/BrandLogo";
 import { Navbar } from "./components/Navbar";
 import { SettingsMenu } from "./components/SettingsMenu";
 import { EmailCard } from "./components/EmailCard";
@@ -576,7 +576,7 @@ function App() {
       <div className="auth-screen auth-loading">
         <div className="auth-loading-inner">
           <span className="brand-mark auth-loading-logo">
-            <BridgeLabzMark size={28} />
+            <BrandLogo size={28} />
           </span>
           <div className="auth-loading-status">
             <LoaderCircle size={15} className="spin" />
@@ -594,7 +594,7 @@ function App() {
         <header className="topbar auth-topbar">
           <a className="brand" href="/" aria-label="BridgeAI by BridgeLabz home">
             <span className="brand-mark">
-              <BridgeLabzMark size={24} />
+              <BrandLogo size={22} />
             </span>
             <span className="brand-text">
               <strong>BridgeAI</strong>
@@ -751,7 +751,7 @@ function App() {
                     <article className={`message-row ${message.role}`} key={message.id}>
                       {message.role === "assistant" && (
                         <div className="message-avatar" aria-hidden="true">
-                          <BridgeLabzMark size={16} />
+                          <BrandLogo size={16} />
                         </div>
                       )}
                       <div className="message-content">

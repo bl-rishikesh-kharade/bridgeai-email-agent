@@ -16,6 +16,9 @@
   --bl-amber: #eaa22b;
   --bl-green: #5d9b37;
   --bl-ribbon: linear-gradient(90deg, #e86c25 0%, #0044eb 35%, #eaa22b 70%, #5d9b37 100%);
+  --logo-frame-start: #0044eb;
+  --logo-frame-end: #2563eb;
+  --logo-fill: rgba(0, 68, 235, 0.08);
 
   /* Cool Ice-Tinted Neutrals & Crisp White Surfaces */
   --ink: #0b1437;
@@ -114,6 +117,9 @@
   --accent-border: rgba(96, 165, 250, 0.34);
   --accent-ring: rgba(59, 130, 246, 0.25);
   --brand-gradient: linear-gradient(135deg, #0044eb 0%, #3b82f6 55%, #38bdf8 100%);
+  --logo-frame-start: #3b82f6;
+  --logo-frame-end: #60a5fa;
+  --logo-fill: rgba(59, 130, 246, 0.16);
   --ambient-glow:
     radial-gradient(ellipse 72% 44% at 50% -4%, rgba(0, 68, 235, 0.18), transparent 72%),
     radial-gradient(circle at 82% 8%, rgba(232, 108, 37, 0.08), transparent 45%),

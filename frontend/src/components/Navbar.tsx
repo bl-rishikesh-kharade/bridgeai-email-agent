@@ -1,7 +1,7 @@
 import React from "react";
 import { Plus } from "lucide-react";
 import type { SyncStatus, ThemeMode } from "../types";
-import { BridgeLabzMark } from "./BridgeLabzMark";
+import { BrandLogo } from "./BrandLogo";
 import { SettingsMenu } from "./SettingsMenu";
 
 interface NavbarProps {
@@ -42,7 +42,7 @@ export const Navbar: React.FC<NavbarProps> = ({
         aria-label="BridgeAI by BridgeLabz home - start new chat"
       >
         <span className="brand-mark">
-          <BridgeLabzMark size={24} />
+          <BrandLogo size={22} />
         </span>
         <span className="brand-text">
           <strong>BridgeAI</strong>
