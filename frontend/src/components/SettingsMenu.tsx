@@ -14,7 +14,6 @@ import type { SyncStatus, ThemeMode } from "../types";
 
 interface SettingsMenuProps {
   themeMode: ThemeMode;
-  resolvedTheme: "light" | "dark";
   onChangeTheme: (mode: ThemeMode) => void;
   email?: string | null;
   busy?: boolean;
@@ -28,14 +27,13 @@ interface SettingsMenuProps {
 }
 
 const THEME_OPTIONS: Array<{ value: ThemeMode; label: string; icon: "system" | "light" | "dark" }> = [
-  { value: "system", label: "System", icon: "system" },
-  { value: "light", label: "Light", icon: "light" },
-  { value: "dark", label: "Dark", icon: "dark" },
+  { value: "system", label: "System theme", icon: "system" },
+  { value: "light", label: "Light mode", icon: "light" },
+  { value: "dark", label: "Dark mode", icon: "dark" },
 ];
 
 export const SettingsMenu: React.FC<SettingsMenuProps> = ({
   themeMode,
-  resolvedTheme,
   onChangeTheme,
   email,
   busy = false,
@@ -98,6 +96,7 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({
         title="Settings"
       >
         <Settings size={16} />
+        {syncing && <span className="nav-sync-indicator" aria-hidden="true" />}
       </button>
 
       {open && (
@@ -109,13 +108,6 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({
           <div className="settings-section">
             <div className="settings-section-header">
               <span>Appearance</span>
-              <span className="settings-hint">
-                {themeMode === "system"
-                  ? `Auto (${resolvedTheme === "dark" ? "Dark" : "Light"})`
-                  : themeMode === "dark"
-                  ? "Dark"
-                  : "Light"}
-              </span>
             </div>
 
             <div className="theme-segmented" role="radiogroup" aria-label="Theme">
@@ -127,13 +119,14 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({
                     type="button"
                     role="radio"
                     aria-checked={active}
-                    className={`theme-option ${active ? "is-active" : ""}`}
+                    aria-label={option.label}
+                    title={option.label}
+                    className={`theme-option theme-option-icon ${active ? "is-active" : ""}`}
                     onClick={() => onChangeTheme(option.value)}
                   >
-                    {option.icon === "system" && <Monitor size={14} />}
-                    {option.icon === "light" && <Sun size={14} />}
-                    {option.icon === "dark" && <Moon size={14} />}
-                    <span>{option.label}</span>
+                    {option.icon === "system" && <Monitor size={15} />}
+                    {option.icon === "light" && <Sun size={15} />}
+                    {option.icon === "dark" && <Moon size={15} />}
                   </button>
                 );
               })}
@@ -187,7 +180,6 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({
             <div className="settings-section settings-divider">
               <div className="settings-section-header">
                 <span>Gmail Account</span>
-                <span className="settings-hint">Read-only</span>
               </div>
               {email && (
                 <div className="settings-account-pill" title={email}>
@@ -209,7 +201,7 @@ export const SettingsMenu: React.FC<SettingsMenuProps> = ({
                 ) : (
                   <LogOut size={14} />
                 )}
-                <span>{switchingAccount ? "Switching account…" : "Switch Google account"}</span>
+                <span>{switchingAccount ? "Switching account…" : "Switch account"}</span>
               </button>
             </div>
           )}

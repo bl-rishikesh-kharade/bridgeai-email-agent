@@ -1,6 +1,7 @@
 import React from "react";
-import { Mail, Plus, RefreshCw } from "lucide-react";
+import { Plus } from "lucide-react";
 import type { SyncStatus, ThemeMode } from "../types";
+import { BridgeLabzMark } from "./BridgeLabzMark";
 import { SettingsMenu } from "./SettingsMenu";
 
 interface NavbarProps {
@@ -9,7 +10,6 @@ interface NavbarProps {
   switchingAccount: boolean;
   hasMessages: boolean;
   themeMode: ThemeMode;
-  resolvedTheme: "light" | "dark";
   syncStatus: SyncStatus | null;
   syncing: boolean;
   onChangeTheme: (mode: ThemeMode) => void;
@@ -25,7 +25,6 @@ export const Navbar: React.FC<NavbarProps> = ({
   switchingAccount,
   hasMessages,
   themeMode,
-  resolvedTheme,
   syncStatus,
   syncing,
   onChangeTheme,
@@ -40,40 +39,18 @@ export const Navbar: React.FC<NavbarProps> = ({
         className="brand"
         type="button"
         onClick={onResetChat}
-        aria-label="BridgeAI Email Agent home - start new chat"
+        aria-label="BridgeAI by BridgeLabz home - start new chat"
       >
         <span className="brand-mark">
-          <Mail size={16} strokeWidth={2.2} />
+          <BridgeLabzMark size={24} />
         </span>
         <span className="brand-text">
           <strong>BridgeAI</strong>
-          <span>Email Agent</span>
+          <span>by BridgeLabz</span>
         </span>
       </button>
 
       <div className="topbar-right">
-        {email && (
-          <button
-            type="button"
-            className="connected-account"
-            onClick={onSyncNow}
-            disabled={syncing}
-            title={
-              syncStatus
-                ? `Connected to ${email} · ${syncStatus.indexed_count} emails indexed (click to sync)`
-                : `Connected to ${email} (click to sync)`
-            }
-          >
-            <span className={`status-dot ${syncing ? "is-syncing" : ""}`} aria-hidden="true" />
-            <span className="connected-email-text">{email}</span>
-            {syncing ? (
-              <RefreshCw size={11} className="spin sync-chip-icon" aria-hidden="true" />
-            ) : syncStatus && syncStatus.indexed_count > 0 ? (
-              <span className="sync-count-badge tabular-nums">{syncStatus.indexed_count}</span>
-            ) : null}
-          </button>
-        )}
-
         <button
           className="nav-action-button new-chat-button"
           type="button"
@@ -88,7 +65,6 @@ export const Navbar: React.FC<NavbarProps> = ({
 
         <SettingsMenu
           themeMode={themeMode}
-          resolvedTheme={resolvedTheme}
           onChangeTheme={onChangeTheme}
           email={email}
           busy={busy}

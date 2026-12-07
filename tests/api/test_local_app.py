@@ -9,7 +9,8 @@ def test_local_ui_and_health_do_not_need_google_authorization():
         health = client.get("/health")
         removed_user_route = client.get("/users")
     assert page.status_code == 200
-    assert "BridgeAI Email Agent" in page.text
+    assert "BridgeAI" in page.text
+    assert "BridgeLabz Email Agent" in page.text
     assert 'id="root"' in page.text
     assert health.status_code == 200
     assert "x-request-id" not in health.headers
@@ -23,7 +24,9 @@ def test_built_react_assets_are_served_by_the_local_app():
                            for part in page.text.split() if part.startswith("src=\"/assets/"))
         script = client.get(script_path)
     assert script.status_code == 200
-    assert "Email Agent" in script.text
+    assert "BridgeLabz" in script.text
+    assert "Turn inbox noise into clear next steps." in script.text
+    assert "Lightweight summary index" not in script.text
     assert "Runs on this computer" not in script.text
 
 

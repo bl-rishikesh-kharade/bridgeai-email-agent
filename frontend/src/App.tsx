@@ -12,7 +12,6 @@ import {
   RotateCcw,
   Search,
   Send,
-  ShieldCheck,
   Sparkles,
   Zap,
 } from "lucide-react";
@@ -27,6 +26,7 @@ import type {
   SyncStatus,
   ThemeMode,
 } from "./types";
+import { BridgeLabzMark } from "./components/BridgeLabzMark";
 import { Navbar } from "./components/Navbar";
 import { SettingsMenu } from "./components/SettingsMenu";
 import { EmailCard } from "./components/EmailCard";
@@ -192,7 +192,7 @@ function App() {
     document.documentElement.style.colorScheme = resolvedTheme;
     const themeMeta = document.querySelector('meta[name="theme-color"]');
     if (themeMeta) {
-      themeMeta.setAttribute("content", resolvedTheme === "dark" ? "#0b0f19" : "#f8fafc");
+      themeMeta.setAttribute("content", resolvedTheme === "dark" ? "#080d1a" : "#f5f8ff");
     }
   }, [themeMode, resolvedTheme]);
 
@@ -576,7 +576,7 @@ function App() {
       <div className="auth-screen auth-loading">
         <div className="auth-loading-inner">
           <span className="brand-mark auth-loading-logo">
-            <Mail size={18} />
+            <BridgeLabzMark size={28} />
           </span>
           <div className="auth-loading-status">
             <LoaderCircle size={15} className="spin" />
@@ -592,19 +592,18 @@ function App() {
     return (
       <div className="auth-screen">
         <header className="topbar auth-topbar">
-          <a className="brand" href="/" aria-label="BridgeAI Email Agent home">
+          <a className="brand" href="/" aria-label="BridgeAI by BridgeLabz home">
             <span className="brand-mark">
-              <Mail size={16} strokeWidth={2.2} />
+              <BridgeLabzMark size={24} />
             </span>
             <span className="brand-text">
               <strong>BridgeAI</strong>
-              <span>Email Agent</span>
+              <span>by BridgeLabz</span>
             </span>
           </a>
           <div className="topbar-right">
             <SettingsMenu
               themeMode={themeMode}
-              resolvedTheme={resolvedTheme}
               onChangeTheme={setThemeMode}
               placement="bottom"
             />
@@ -613,26 +612,31 @@ function App() {
         <main className="auth-main">
           <section className="auth-card">
             <div className="auth-card-badge">
-              <Sparkles size={12} />
-              <span>AI Workspace Assistant</span>
+              <span className="brand-dots" aria-hidden="true">
+                <i className="dot-orange" />
+                <i className="dot-blue" />
+                <i className="dot-amber" />
+                <i className="dot-green" />
+              </span>
+              <span>BridgeLabz Workspace</span>
             </div>
             <h1>Connect your Gmail</h1>
             <p className="auth-subtitle">
-              Triage high-priority messages, search every folder semantically, and summarize long threads in seconds.
+              Turn inbox noise into clear next steps — surface key threads, summarize updates, and get instant answers.
             </p>
 
             <ul className="auth-features">
               <li>
-                <span className="auth-feature-icon"><Zap size={13} /></span>
-                <span>Instant priority triage &amp; meeting link detection</span>
+                <span className="auth-feature-icon tone-blue"><Zap size={13} /></span>
+                <span>Priority insights &amp; meeting link detection</span>
               </li>
               <li>
-                <span className="auth-feature-icon"><Search size={13} /></span>
-                <span>Semantic search across Inbox, Sent, and Spam</span>
+                <span className="auth-feature-icon tone-orange"><Search size={13} /></span>
+                <span>Smart search across Inbox, Sent, and Spam</span>
               </li>
               <li>
-                <span className="auth-feature-icon"><Lock size={13} /></span>
-                <span>Encrypted OAuth tokens · Raw emails stay in Gmail</span>
+                <span className="auth-feature-icon tone-green"><Lock size={13} /></span>
+                <span>Encrypted OAuth · Read-only Gmail protection</span>
               </li>
             </ul>
 
@@ -661,11 +665,6 @@ function App() {
               <RefreshCw size={12} />
               <span>Check connection again</span>
             </button>
-
-            <p className="auth-privacy">
-              <ShieldCheck size={14} />
-              <span>Encrypted OAuth · Lightweight summary index only · Raw emails stay in Gmail.</span>
-            </p>
           </section>
         </main>
       </div>
@@ -681,7 +680,6 @@ function App() {
         switchingAccount={switchingAccount}
         hasMessages={messages.length > 0}
         themeMode={themeMode}
-        resolvedTheme={resolvedTheme}
         syncStatus={syncStatus}
         syncing={syncing}
         onChangeTheme={setThemeMode}
@@ -697,56 +695,54 @@ function App() {
           aria-label="Email Agent conversation"
         >
           {messages.length === 0 ? (
-            <>
-              <div className="empty-state">
-                <div className="empty-hero">
-                  <div className="hero-badge">
-                    <Sparkles size={12} />
-                    <span>Intelligent Inbox Assistant</span>
-                  </div>
-                  <h1>What&apos;s on the agenda today?</h1>
-                  <p>Search across Inbox, Spam, and Sent, triage urgent threads, or ask anything about your emails.</p>
+            <div className="empty-state">
+              <div className="empty-hero">
+                <div className="hero-badge">
+                  <span className="brand-dots" aria-hidden="true">
+                    <i className="dot-orange" />
+                    <i className="dot-blue" />
+                    <i className="dot-amber" />
+                    <i className="dot-green" />
+                  </span>
+                  <span>BridgeAI · BridgeLabz Workspace</span>
                 </div>
-
-                <ChatComposer
-                  draft={draft}
-                  busy={busy}
-                  error={error}
-                  centered
-                  onDraftChange={setDraft}
-                  onSubmitMessage={(text, filterId) => void submitMessage(text, filterId)}
-                />
-
-                <div className="starter-grid">
-                  {STARTER_PROMPTS.map((item) => (
-                    <button
-                      key={item.label}
-                      type="button"
-                      className="starter-card"
-                      disabled={busy}
-                      onClick={() => void submitMessage(item.prompt, item.filterId)}
-                    >
-                      <span className="starter-card-icon">
-                        {item.icon === "important" && <Sparkles size={15} />}
-                        {item.icon === "unread" && <Mail size={15} />}
-                        {item.icon === "spam" && <AlertTriangle size={15} />}
-                        {item.icon === "sent" && <Send size={15} />}
-                      </span>
-                      <span className="starter-card-copy">
-                        <strong>{item.label}</strong>
-                        <span>{item.subtitle}</span>
-                      </span>
-                      <ArrowUpRight size={14} className="starter-arrow" />
-                    </button>
-                  ))}
-                </div>
+                <h1>Turn inbox noise into clear next steps.</h1>
+                <p>Instant summaries, smart search, and priority insights on demand.</p>
               </div>
 
-              <div className="empty-footer">
-                <ShieldCheck size={12} />
-                <span>Lightweight summary index only · Raw emails stay in Gmail</span>
+              <ChatComposer
+                draft={draft}
+                busy={busy}
+                error={error}
+                centered
+                onDraftChange={setDraft}
+                onSubmitMessage={(text, filterId) => void submitMessage(text, filterId)}
+              />
+
+              <div className="starter-grid">
+                {STARTER_PROMPTS.map((item) => (
+                  <button
+                    key={item.label}
+                    type="button"
+                    className={`starter-card tone-${item.icon}`}
+                    disabled={busy}
+                    onClick={() => void submitMessage(item.prompt, item.filterId)}
+                  >
+                    <span className="starter-card-icon">
+                      {item.icon === "important" && <Sparkles size={15} />}
+                      {item.icon === "unread" && <Mail size={15} />}
+                      {item.icon === "spam" && <AlertTriangle size={15} />}
+                      {item.icon === "sent" && <Send size={15} />}
+                    </span>
+                    <span className="starter-card-copy">
+                      <strong>{item.label}</strong>
+                      <span>{item.subtitle}</span>
+                    </span>
+                    <ArrowUpRight size={14} className="starter-arrow" />
+                  </button>
+                ))}
               </div>
-            </>
+            </div>
           ) : (
             <>
               <div className="chat-body" ref={chatBodyRef} onScroll={handleChatScroll}>
@@ -755,7 +751,7 @@ function App() {
                     <article className={`message-row ${message.role}`} key={message.id}>
                       {message.role === "assistant" && (
                         <div className="message-avatar" aria-hidden="true">
-                          <Sparkles size={14} />
+                          <BridgeLabzMark size={16} />
                         </div>
                       )}
                       <div className="message-content">

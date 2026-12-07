@@ -1,6 +1,6 @@
 import React, { useEffect, useRef } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
-import { ArrowUp, Inbox, ListChecks, ShieldCheck, Sparkles, Square } from "lucide-react";
+import { ArrowUp, Inbox, ListChecks, Sparkles, Square } from "lucide-react";
 
 interface ChatComposerProps {
   draft: string;
@@ -142,13 +142,9 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
 
       {!centered && (
         <div className="composer-foot">
-          <span className="privacy-inline">
-            <ShieldCheck size={12} />
-            <span>Lightweight summary index · Raw emails stay in Gmail</span>
-          </span>
           <span className="composer-meta tabular-nums">
             <span className="keyboard-hint">Enter to send · Shift+Enter new line</span>
-            {draft.length > 200 && <span> · {draft.length}/4000</span>}
+            {draft.length > 200 && <span className="char-count"> · {draft.length}/4000</span>}
           </span>
         </div>
       )}
