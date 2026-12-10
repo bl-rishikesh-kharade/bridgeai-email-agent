@@ -31,6 +31,7 @@ def run_cron_sync(oauth_manager: Any, fallback_provider: Any = None, *, backfill
                 service_factory=lambda c=creds: oauth_manager.service("gmail", "v1", creds=c),
                 oauth_manager=oauth_manager,
             )
+            prev_token = token_data.get("token")
             res = email_index_service.sync_user_mailbox(
                 user_email,
                 provider,
@@ -39,9 +40,10 @@ def run_cron_sync(oauth_manager: Any, fallback_provider: Any = None, *, backfill
                 min_interval_seconds=0,
                 include_backfill=True,
             )
-            # Save potentially refreshed token back to DB
-            if token_data.get("refresh_token"):
-                email_index_service.save_user_credentials(user_email, token_data)
+            # Save potentially refreshed token back to DB only if it changed
+            if creds and getattr(creds, "token", None) and creds.token != prev_token and token_data.get("refresh_token"):
+                updated_token = {**token_data, "token": creds.token}
+                email_index_service.save_user_credentials(user_email, updated_token)
             results.append({"user_email": user_email, **res})
         except Exception as exc:
             logger.warning("Cron sync failed for %s: %s", user_email, exc)
@@ -82,19 +84,15 @@ def start_local_sync_loop(
         if stop_event.wait(4.0):
             return
         while not stop_event.is_set():
-            try:
-                run_cron_sync(oauth_manager, fallback_provider)
-            except Exception as exc:
-                logger.debug("Background local sync pass error: %s", exc)
-            # If backfill is still incomplete on any account, step faster (25s) until complete; otherwise use interval
             wait_seconds = settings.email_sync_interval_seconds
             try:
-                for acc in email_index_service.list_sync_accounts():
-                    if not acc.get("backfill_completed"):
+                summary = run_cron_sync(oauth_manager, fallback_provider)
+                for res in summary.get("results") or []:
+                    if res.get("synced") and not res.get("backfill_completed"):
                         wait_seconds = min(wait_seconds, 25)
                         break
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Background local sync pass error: %s", exc)
             if stop_event.wait(wait_seconds):
                 break
 

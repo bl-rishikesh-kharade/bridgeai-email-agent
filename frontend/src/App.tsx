@@ -22,6 +22,7 @@ import type {
   AuthStatus,
   ChatEmailOption,
   ChatResponse,
+  ConversationHistoryResponse,
   Message,
   SyncStatus,
   ThemeMode,
@@ -33,7 +34,7 @@ import { EmailCard } from "./components/EmailCard";
 import { EmailActionToolbar } from "./components/EmailActionToolbar";
 import { ChatComposer } from "./components/ChatComposer";
 
-const SESSION_STORAGE_KEY = "bridgeai_active_chat";
+const CONVERSATION_ID_KEY = "bridgeai_conversation_id";
 const THEME_STORAGE_KEY = "bridgeai_theme";
 
 function loadThemeMode(): ThemeMode {
@@ -60,40 +61,26 @@ function createId(): string {
   return `msg-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function loadSessionMessages(): Message[] {
+function loadOrCreateConversationId(): string {
   try {
-    const raw = sessionStorage.getItem(SESSION_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) {
-      return parsed.map((m) => ({
-        ...m,
-        time: new Date(m.time),
-      }));
+    const existing = sessionStorage.getItem(CONVERSATION_ID_KEY);
+    if (existing && existing.trim()) {
+      return existing.trim();
     }
+    const created = createId();
+    sessionStorage.setItem(CONVERSATION_ID_KEY, created);
+    return created;
   } catch {
-    // Ignore parsing errors
+    return createId();
   }
-  return [];
 }
 
-function buildHistoryPayload(messages: Message[]): Array<{ role: string; text: string }> {
-  return messages.slice(-6).map((m) => {
-    if (m.role === "assistant" && m.emailOptions && m.emailOptions.length > 0) {
-      const cardList = m.emailOptions
-        .slice(0, 10)
-        .map((e, i) => `${i + 1}. "${e.subject}" from ${e.sender} [id:${e.id}]`)
-        .join("; ");
-      return {
-        role: m.role,
-        text: `${m.text}\n[Displayed email cards: ${cardList}]`.slice(0, 3900),
-      };
-    }
-    return {
-      role: m.role,
-      text: m.text.slice(0, 3900),
-    };
-  });
+function persistConversationId(conversationId: string): void {
+  try {
+    sessionStorage.setItem(CONVERSATION_ID_KEY, conversationId);
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 function extractContextEmailIds(messages: Message[]): string[] {
@@ -147,7 +134,8 @@ function App() {
   const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
   const [syncing, setSyncing] = useState(false);
 
-  const [messages, setMessages] = useState<Message[]>(loadSessionMessages);
+  const [conversationId, setConversationId] = useState<string>(loadOrCreateConversationId);
+  const [messages, setMessages] = useState<Message[]>([]);
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [loadingText, setLoadingText] = useState("Thinking…");
@@ -242,18 +230,36 @@ function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [auth?.connected]);
 
-  // Sync messages to browser sessionStorage so Ctrl+R preserves the active chat
+  // Reload active conversation messages from PostgreSQL on Ctrl+R or login
   useEffect(() => {
-    try {
-      if (messages.length > 0) {
-        sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(messages));
-      } else {
-        sessionStorage.removeItem(SESSION_STORAGE_KEY);
+    if (!auth?.connected || !conversationId) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const response = await fetch(`/agent/conversations/${encodeURIComponent(conversationId)}`, {
+          cache: "no-store",
+        });
+        if (!response.ok || cancelled) return;
+        const data = (await response.json()) as ConversationHistoryResponse;
+        if (cancelled || !Array.isArray(data.messages) || data.messages.length === 0) return;
+        const restored: Message[] = data.messages.map((m) => ({
+          id: m.id,
+          role: m.role,
+          text: m.text,
+          time: m.created_at ? new Date(m.created_at) : new Date(),
+          emailOptions: m.email_options && m.email_options.length > 0 ? m.email_options : undefined,
+          suggestedChoices: m.suggested_choices && m.suggested_choices.length > 0 ? m.suggested_choices : undefined,
+          referencedEmailIds: m.referenced_email_ids && m.referenced_email_ids.length > 0 ? m.referenced_email_ids : undefined,
+        }));
+        setMessages((prev) => (prev.length === 0 ? restored : prev));
+      } catch {
+        // Non-fatal history restore error
       }
-    } catch {
-      // Ignore quota errors
-    }
-  }, [messages]);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [auth?.connected, conversationId]);
 
   // Smoothly scroll internal chat container when messages update
   useEffect(() => {
@@ -279,17 +285,15 @@ function App() {
   }
 
   function handleResetChat() {
+    const nextConversationId = createId();
+    persistConversationId(nextConversationId);
+    setConversationId(nextConversationId);
     setMessages([]);
     setDraft("");
     setError("");
     setSelectedEmailIds(new Set());
     setMarkedReadIds(new Set());
     setShowScrollDown(false);
-    try {
-      sessionStorage.removeItem(SESSION_STORAGE_KEY);
-    } catch {
-      // Ignore
-    }
   }
 
   async function handleClearMemory(): Promise<boolean> {
@@ -355,6 +359,9 @@ function App() {
       const response = await fetch("/auth/disconnect", { method: "POST" });
       const data = (await response.json().catch(() => ({}))) as AuthStatus;
       if (!response.ok) throw new Error(data.detail || "The Google account could not be disconnected.");
+      const nextConversationId = createId();
+      persistConversationId(nextConversationId);
+      setConversationId(nextConversationId);
       setMessages([]);
       setDraft("");
       setAuthError("");
@@ -398,6 +405,7 @@ function App() {
   async function handleMarkSelectedAsRead(idsToMark: string[]) {
     if (idsToMark.length === 0 || markingRead) return;
     setMarkingRead(true);
+    setError("");
     try {
       const response = await fetch("/agent/emails/mark-read", {
         method: "POST",
@@ -416,9 +424,11 @@ function App() {
           idsToMark.forEach((id) => next.delete(id));
           return next;
         });
+      } else {
+        setError(data.detail || "Could not mark selected emails as read.");
       }
-    } catch (err) {
-      console.error("Failed to mark emails as read", err);
+    } catch {
+      setError("Could not mark selected emails as read. Please try again.");
     } finally {
       setMarkingRead(false);
     }
@@ -437,13 +447,10 @@ function App() {
 
     if (filterId === "important_unread") {
       setLoadingText("Fetching unread important emails…");
-    } else if (/\b(mail|email|inbox|unread|spam|trash|sent|draft|summar|search|find|sender|from|recent)\b/i.test(clean)) {
-      setLoadingText("Checking your Gmail…");
     } else {
       setLoadingText("Thinking…");
     }
 
-    const historyPayload = buildHistoryPayload(messages);
     const contextEmailIds = extractContextEmailIds(messages);
 
     setMessages((current) => [
@@ -461,7 +468,7 @@ function App() {
     const abortController = new AbortController();
     abortControllerRef.current = abortController;
     userAbortedRef.current = false;
-    const timeoutId = window.setTimeout(() => abortController.abort(), 45000);
+    const timeoutId = window.setTimeout(() => abortController.abort(), 90000);
 
     let browserTimezone: string | undefined;
     try {
@@ -477,9 +484,9 @@ function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           message: clean,
+          conversation_id: conversationId,
           filter_id: filterId,
           context_email_ids: contextEmailIds,
-          history: historyPayload,
           timezone: browserTimezone,
           tz_offset_minutes: tzOffsetMinutes,
         }),
@@ -495,6 +502,18 @@ function App() {
           const refreshData = (await refreshRes.json().catch(() => ({}))) as AuthStatus;
           if (refreshData?.connected) {
             setAuth(refreshData);
+            setMessages((current) => [
+              ...current,
+              {
+                id: createId(),
+                role: "assistant",
+                text: "Your Gmail session was refreshed. Tap Retry below to run your request.",
+                time: new Date(),
+                isError: true,
+                retryPrompt: clean,
+                retryFilterId: filterId,
+              },
+            ]);
             return;
           }
         } catch {

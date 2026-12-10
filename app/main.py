@@ -10,6 +10,7 @@ from app.api.routes.agent import build_router as build_agent_router
 from app.api.routes.sync import build_router as build_sync_router
 from app.api.routes.health import router as health_router
 from app.core.config import settings
+from app.core.database import reset_pg_pool
 from app.core.logger import log_event
 from app.integrations.email.gmail_provider import GmailEmailProvider, GmailProviderError
 from app.integrations.google.oauth import GoogleOAuthManager
@@ -35,6 +36,7 @@ def create_app():
             sync_stop_event.set()
             if sync_thread and sync_thread.is_alive():
                 sync_thread.join(timeout=1.5)
+            reset_pg_pool()
             log_event("application.stopped", environment=settings.environment)
 
     app = FastAPI(
@@ -56,12 +58,15 @@ def create_app():
     static_dir = Path(__file__).parent / "static"
     frontend_dist = Path(__file__).parent.parent / "frontend" / "dist"
     react_ui_dir = frontend_dist if (frontend_dist / "index.html").is_file() else (static_dir / "react-ui")
-    if (react_ui_dir / "index.html").is_file():
-        app.mount("/assets", StaticFiles(directory=react_ui_dir / "assets"), name="frontend-assets")
+    assets_dir = react_ui_dir / "assets"
+    if (react_ui_dir / "index.html").is_file() and assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=assets_dir), name="frontend-assets")
 
     @app.get("/", include_in_schema=False)
     def home():
         react_index = react_ui_dir / "index.html"
+        if not react_index.is_file():
+            return JSONResponse(status_code=404, content={"detail": "Frontend build not found."})
         return FileResponse(
             react_index,
             headers={
@@ -79,7 +84,7 @@ app = create_app()
 
 def run():
     import uvicorn
-    is_dev = settings.environment != "production"
+    is_dev = settings.environment == "development"
     uvicorn.run("app.main:app", host="127.0.0.1", port=settings.app_port, reload=is_dev)
 
 

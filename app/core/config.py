@@ -23,19 +23,18 @@ class Settings(BaseSettings):
     email_backfill_batch_size: int = Field(default=100, ge=10, le=200)
 
     # LLM Provider & AI Models
-    llm_provider: Literal["groq", "gemini"] = "groq"
+    llm_provider: Literal["groq", "gemini"] = "gemini"
 
-    # Groq (Ultra-fast, proactive human-like responses)
+    # Groq (Optional single model if LLM_PROVIDER=groq)
     groq_api_key: str | None = None
-    groq_model: str = Field(default="qwen/qwen3.8-27b", min_length=1, max_length=100)
-    groq_fallback_model: str = Field(default="openai/gpt-oss-120b", min_length=1, max_length=100)
+    groq_model: str = Field(default="openai/gpt-oss-120b", min_length=1, max_length=100)
 
     # Local Free Embeddings (FastEmbed ONNX CPU - BAAI/bge-small-en-v1.5)
     embedding_model: str = Field(default="BAAI/bge-small-en-v1.5", min_length=1, max_length=150)
 
-    # Gemini (Optional chat fallback)
+    # Gemini (Single production model for fast reasoning and tool calling)
     gemini_api_key: str | None = None
-    gemini_model: str = Field(default="gemini-3.5-flash-lite", min_length=1, max_length=100)
+    gemini_model: str = Field(default="gemini-3.1-flash-lite", min_length=1, max_length=100)
     gemini_temperature: float = Field(default=0.2, ge=0, le=2)
 
     # OAuth
@@ -55,7 +54,6 @@ class Settings(BaseSettings):
 
     # Limits
     max_email_list_limit: int = Field(default=100, ge=1, le=500)
-    default_email_list_limit: int = Field(default=100, ge=1, le=100)
 
     @field_validator("log_level")
     @classmethod
@@ -72,6 +70,10 @@ class Settings(BaseSettings):
             has_groq = bool(self.groq_api_key and self.groq_api_key.strip())
             if not has_gemini and not has_groq:
                 raise ValueError("Production requires GEMINI_API_KEY or GROQ_API_KEY.")
+            if self.llm_provider == "groq" and not has_groq:
+                raise ValueError("Production with LLM_PROVIDER=groq requires GROQ_API_KEY.")
+            if self.llm_provider == "gemini" and not has_gemini:
+                raise ValueError("Production with LLM_PROVIDER=gemini requires GEMINI_API_KEY.")
         return self
 
     model_config = SettingsConfigDict(

@@ -3,6 +3,7 @@ import base64
 import logging
 from datetime import datetime, timezone
 from email.utils import getaddresses
+from typing import Any
 from urllib.parse import quote
 from app.core.logger import log_event
 from app.integrations.google.oauth import GoogleOAuthManager
@@ -32,7 +33,6 @@ class GmailEmailProvider:
         "forums": ["CATEGORY_FORUMS"],
         "all": [],
     }
-    RECENT_QUERY = "newer_than:2d"
 
     def __init__(self, service=None, service_factory=None, oauth_manager=None):
         self._service = service
@@ -279,25 +279,7 @@ class GmailEmailProvider:
             labels = self.FILTER_LABEL_IDS[filter_id] or None
             need_spam_trash = include_spam_trash or filter_id in {"spam", "trash", "all"}
             return self.list_emails(limit, label_ids=labels, include_spam_trash=need_spam_trash)
-        if filter_id in {"unread_last_48_hours", "important_unread_last_48_hours"}:
-            return self.list_emails(
-                limit, query=self.RECENT_QUERY,
-                label_ids=self.FILTER_LABEL_IDS["unread"],
-            )
         raise ValueError("Unsupported email filter.")
-
-    def has_more_filtered_emails(self, filter_id: str, threshold: int = 100) -> bool:
-        if "unread" not in filter_id or threshold < 1:
-            raise ValueError("Unsupported email filter or threshold.")
-        try:
-            result = self._gmail.users().messages().list(
-                userId="me", labelIds=self.FILTER_LABEL_IDS["unread"], maxResults=threshold + 1,
-            ).execute()
-            return len(result.get("messages", [])) > threshold
-        except GmailProviderError:
-            raise
-        except Exception as exc:
-            raise GmailProviderError("Gmail message listing failed.") from exc
 
     def get_account_email(self, *, _retry: bool = True) -> str:
         if self._account_email:
@@ -336,7 +318,7 @@ class GmailEmailProvider:
         sender_only: bool = False,
         include_spam_trash: bool = False,
     ) -> list[Email]:
-        clean_query = " ".join(str(query).split()).replace('"', "").replace("\\", "")
+        clean_query = " ".join(str(query).split()).replace("\\", "")
         if not clean_query or len(clean_query) > 200:
             raise ValueError("Email search query must contain between 1 and 200 characters.")
         if not 1 <= limit <= 500:
@@ -348,7 +330,14 @@ class GmailEmailProvider:
             "filename:", "list:", "deliveredto:", "rfc822msgid:",
         )
         has_operator = any(op in clean_query.lower() for op in operators)
-        gmail_query = f'from:"{clean_query}"' if sender_only else (clean_query if has_operator else f'"{clean_query}"')
+        if sender_only:
+            plain = clean_query.replace('"', "")
+            gmail_query = f'from:"{plain}"'
+        elif has_operator:
+            gmail_query = clean_query
+        else:
+            plain = clean_query.replace('"', "")
+            gmail_query = f'"{plain}"'
         return self.list_emails(limit, query=gmail_query, include_spam_trash=include_spam_trash)
 
     def mark_as_read(self, email_ids: list[str], *, _retry: bool = True) -> int:
@@ -447,19 +436,18 @@ class GmailEmailProvider:
                 raise GmailAuthorizationError("Gmail access is denied.") from exc
             raise GmailProviderError("Failed to list Gmail message page.") from exc
 
-    def fetch_history_changes(
+    def fetch_history_delta(
         self,
         start_history_id: str,
         *,
         max_results: int = 500,
         _retry: bool = True,
-    ) -> tuple[list[str], list[str], str | None, bool]:
-        """Fetch message additions, label updates, and deletions since start_history_id.
-
-        Returns (upsert_ids, deleted_ids, latest_history_id, expired_404).
-        """
-        upsert_ids: list[str] = []
-        seen_upserts: set[str] = set()
+    ) -> dict[str, Any]:
+        """Fetch structured Gmail history delta separating new messages from label-only changes."""
+        added_ids: list[str] = []
+        seen_added: set[str] = set()
+        label_added: dict[str, set[str]] = {}
+        label_removed: dict[str, set[str]] = {}
         deleted_ids: list[str] = []
         seen_deletes: set[str] = set()
         latest_history_id: str | None = start_history_id
@@ -480,12 +468,27 @@ class GmailEmailProvider:
                     latest_history_id = str(resp["historyId"])
 
                 for record in resp.get("history", []):
-                    for key in ("messagesAdded", "labelAdded", "labelRemoved"):
-                        for item in record.get(key, []):
-                            mid = (item.get("message") or {}).get("id")
-                            if mid and mid not in seen_upserts:
-                                seen_upserts.add(mid)
-                                upsert_ids.append(mid)
+                    for item in record.get("messagesAdded", []):
+                        mid = (item.get("message") or {}).get("id")
+                        if mid and mid not in seen_added:
+                            seen_added.add(mid)
+                            added_ids.append(mid)
+                    for item in record.get("labelsAdded", record.get("labelAdded", [])):
+                        msg = item.get("message") or {}
+                        mid = msg.get("id")
+                        lbls = {str(l) for l in (item.get("labelIds") or []) if l}
+                        if mid and lbls:
+                            label_added.setdefault(mid, set()).update(lbls)
+                            if mid in label_removed:
+                                label_removed[mid].difference_update(lbls)
+                    for item in record.get("labelsRemoved", record.get("labelRemoved", [])):
+                        msg = item.get("message") or {}
+                        mid = msg.get("id")
+                        lbls = {str(l) for l in (item.get("labelIds") or []) if l}
+                        if mid and lbls:
+                            label_removed.setdefault(mid, set()).update(lbls)
+                            if mid in label_added:
+                                label_added[mid].difference_update(lbls)
                     for item in record.get("messagesDeleted", []):
                         mid = (item.get("message") or {}).get("id")
                         if mid and mid not in seen_deletes:
@@ -493,20 +496,64 @@ class GmailEmailProvider:
                             deleted_ids.append(mid)
 
                 page_token = resp.get("nextPageToken")
-                if not page_token or len(upsert_ids) >= max_results:
+                if not page_token or len(added_ids) >= max_results:
+                    if page_token and len(added_ids) >= max_results:
+                        # History ID returned by Gmail reflects the latest mailbox state,
+                        # so avoid advancing past unread pages by trimming rather than dropping pages,
+                        # or preserving start_history_id when truncated.
+                        latest_history_id = start_history_id
                     break
 
-            # Remove IDs that were subsequently deleted
             if seen_deletes:
-                upsert_ids = [mid for mid in upsert_ids if mid not in seen_deletes]
-            return upsert_ids, deleted_ids, latest_history_id, False
+                added_ids = [mid for mid in added_ids if mid not in seen_deletes]
+                for mid in seen_deletes:
+                    label_added.pop(mid, None)
+                    label_removed.pop(mid, None)
+
+            return {
+                "added_ids": added_ids,
+                "label_added": {k: v for k, v in label_added.items() if v},
+                "label_removed": {k: v for k, v in label_removed.items() if v},
+                "deleted_ids": deleted_ids,
+                "latest_history_id": latest_history_id,
+                "expired_404": False,
+            }
         except Exception as exc:
             status = self._status_code(exc)
             if status == 404:
-                return [], [], None, True
+                return {
+                    "added_ids": [],
+                    "label_added": {},
+                    "label_removed": {},
+                    "deleted_ids": [],
+                    "latest_history_id": None,
+                    "expired_404": True,
+                }
             if status in {401, 403}:
                 if _retry and self._oauth_manager:
                     self.refresh_and_reset()
-                    return self.fetch_history_changes(start_history_id, max_results=max_results, _retry=False)
+                    return self.fetch_history_delta(start_history_id, max_results=max_results, _retry=False)
                 raise GmailAuthorizationError("Gmail access is denied.") from exc
             raise GmailProviderError("Failed to fetch Gmail history changes.") from exc
+
+    def fetch_history_changes(
+        self,
+        start_history_id: str,
+        *,
+        max_results: int = 500,
+        _retry: bool = True,
+    ) -> tuple[list[str], list[str], str | None, bool]:
+        """Fetch message additions, label updates, and deletions since start_history_id.
+
+        Returns (upsert_ids, deleted_ids, latest_history_id, expired_404).
+        """
+        delta = self.fetch_history_delta(start_history_id, max_results=max_results, _retry=_retry)
+        if delta["expired_404"]:
+            return [], [], None, True
+        upsert_ids: list[str] = list(delta["added_ids"])
+        seen = set(upsert_ids)
+        for mid in list(delta["label_added"].keys()) + list(delta["label_removed"].keys()):
+            if mid not in seen:
+                seen.add(mid)
+                upsert_ids.append(mid)
+        return upsert_ids, delta["deleted_ids"], delta["latest_history_id"], False

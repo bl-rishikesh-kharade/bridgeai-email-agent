@@ -25,13 +25,14 @@ except ImportError:
     HAS_POSTGRES = False
     logger.warning("psycopg2 or pgvector not installed. PostgreSQL features disabled.")
 
-_ALLOWED_VECTOR_TABLES = frozenset({"chat_memories", "email_index", "user_importance_exemplars"})
+_TABLE_VECTOR_INDEXES = {
+    "chat_memories": "idx_chat_memories_embedding_hnsw",
+    "email_index": "idx_email_index_embedding_hnsw",
+    "user_importance_exemplars": "idx_user_exemplars_embedding_hnsw",
+}
+_ALLOWED_VECTOR_TABLES = frozenset(_TABLE_VECTOR_INDEXES.keys())
 _ALLOWED_VECTOR_COLUMNS = frozenset({"embedding"})
-_ALLOWED_VECTOR_INDEXES = frozenset({
-    "idx_chat_memories_embedding_hnsw",
-    "idx_email_index_embedding_hnsw",
-    "idx_user_exemplars_embedding_hnsw",
-})
+_ALLOWED_VECTOR_INDEXES = frozenset(_TABLE_VECTOR_INDEXES.values())
 
 _POOLS: dict[str, Any] = {}
 _POOL_LOCK = threading.Lock()
@@ -61,7 +62,13 @@ def _register_vector_once(conn: Any) -> None:
         except TypeError:
             pass
     except Exception:
-        pass
+        # On brand-new databases where CREATE EXTENSION vector hasn't run yet,
+        # psycopg2 enters an aborted transaction state that must be rolled back.
+        try:
+            if not getattr(conn, "autocommit", False):
+                conn.rollback()
+        except Exception:
+            pass
 
 
 def get_pg_pool(database_url: str | None) -> Any:
@@ -71,7 +78,15 @@ def get_pg_pool(database_url: str | None) -> Any:
     with _POOL_LOCK:
         pool = _POOLS.get(database_url)
         if pool is None or getattr(pool, "closed", False):
-            pool = ThreadedConnectionPool(minconn=1, maxconn=8, dsn=database_url)
+            pool = ThreadedConnectionPool(
+                minconn=1,
+                maxconn=8,
+                dsn=database_url,
+                keepalives=1,
+                keepalives_idle=30,
+                keepalives_interval=10,
+                keepalives_count=3,
+            )
             _POOLS[database_url] = pool
         return pool
 
@@ -90,15 +105,6 @@ def reset_pg_pool(database_url: str | None = None) -> None:
             pool.closeall()
         except Exception:
             pass
-
-
-def open_pg_connection(database_url: str | None) -> Any:
-    """Open a standalone psycopg2 connection with pgvector type registration."""
-    if not database_url or not HAS_POSTGRES or psycopg2 is None:
-        return None
-    conn = psycopg2.connect(database_url)
-    _register_vector_once(conn)
-    return conn
 
 
 @contextmanager
@@ -143,12 +149,20 @@ def pg_connection(database_url: str | None, connect_fn: Any = None) -> Iterator[
         return
 
     conn = pool.getconn()
+    from_pool = True
     if getattr(conn, "closed", 0) != 0:
         try:
             pool.putconn(conn, close=True)
         except Exception:
             pass
         conn = pool.getconn()
+        if getattr(conn, "closed", 0) != 0:
+            try:
+                pool.putconn(conn, close=True)
+            except Exception:
+                pass
+            conn = (connect_fn or psycopg2.connect)(database_url)
+            from_pool = False
 
     _register_vector_once(conn)
     discard = False
@@ -166,7 +180,10 @@ def pg_connection(database_url: str | None, connect_fn: Any = None) -> Iterator[
     finally:
         is_closed = bool(getattr(conn, "closed", 0))
         try:
-            pool.putconn(conn, close=discard or is_closed)
+            if from_pool:
+                pool.putconn(conn, close=discard or is_closed)
+            elif not is_closed:
+                conn.close()
         except Exception:
             pass
 
@@ -202,7 +219,7 @@ def ensure_vector_dimension(
     expected_type = f"vector({expected_dim})"
     previous_type = row[0] if row and row[0] else None
     if previous_type and previous_type != expected_type:
-        hnsw_index = f"idx_{table_name}_{column_name}_hnsw"
+        hnsw_index = _TABLE_VECTOR_INDEXES.get(table_name)
         if hnsw_index in _ALLOWED_VECTOR_INDEXES:
             cur.execute(f"DROP INDEX IF EXISTS {hnsw_index};")
         cur.execute(f"UPDATE {table_name} SET {column_name} = NULL;")

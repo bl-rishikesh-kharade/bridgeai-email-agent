@@ -18,69 +18,24 @@ except ImportError:
 
 from app.core.config import settings
 from app.core.logger import log_event
-from app.services.ai_service import AgentToolCall, AgentTurn, AIServiceConfigurationError
+from app.schemas.llm import AgentToolCall, AgentTurn, LLMConfigurationError
 
 
 class GroqService:
-    """Manages Groq chat completions, function calling, and fallback orchestration."""
+    """Manages Groq chat completions and function calling with a single primary model."""
 
     def __init__(
         self,
         api_key: str | None = None,
         model: str | None = None,
-        fallback_model: str | None = None,
     ):
         if not HAS_GROQ or Groq is None:
-            raise AIServiceConfigurationError("The 'groq' package is not installed.")
+            raise LLMConfigurationError("The 'groq' package is not installed.")
         self.api_key = api_key or settings.groq_api_key
         if not self.api_key:
-            raise AIServiceConfigurationError("GROQ_API_KEY is not configured.")
+            raise LLMConfigurationError("GROQ_API_KEY is not configured.")
         self.client = Groq(api_key=self.api_key)
-        self.model = model or settings.groq_model or "qwen/qwen3.8-27b"
-        self.fallback_model = (
-            fallback_model
-            if fallback_model is not None
-            else (settings.groq_fallback_model or "openai/gpt-oss-120b")
-        )
-
-    def _candidate_models(self) -> list[str]:
-        candidates: list[str] = []
-        for candidate in (self.model, self.fallback_model, "openai/gpt-oss-120b"):
-            name = (candidate or "").strip()
-            if name and name not in candidates:
-                candidates.append(name)
-        return candidates
-
-    @staticmethod
-    def _should_fallback(exc: Exception) -> bool:
-        status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
-        err_type = type(exc).__name__.lower()
-        err_msg = str(exc).lower()
-        if status in {401, 403} or "authentication" in err_type or "invalid_api_key" in err_msg:
-            return False
-        return (
-            status in {404, 408, 413, 429, 500, 502, 503, 504}
-            or any(
-                token in err_msg
-                for token in (
-                    "rate_limit",
-                    "rate limit",
-                    "tokens per minute",
-                    "requests per day",
-                    "tokens per day",
-                    "model_not_found",
-                    "decommissioned",
-                    "overloaded",
-                    "unavailable",
-                    "timeout",
-                    "connection",
-                )
-            )
-            or any(
-                token in err_type
-                for token in ("ratelimit", "timeout", "connection", "internalserver", "notfound")
-            )
-        )
+        self.model = (model or settings.groq_model or "openai/gpt-oss-120b").strip()
 
     def _convert_tool_declarations(self, tool_declarations: list[dict]) -> list[dict]:
         """Convert standard JSON schemas into OpenAI/Groq function calling format."""
@@ -177,84 +132,68 @@ class GroqService:
         *,
         tools_enabled: bool = True,
     ) -> AgentTurn:
-        """Execute one conversational agent turn with automatic Groq model fallback."""
+        """Execute one conversational agent turn with the single configured Groq model."""
         groq_messages = self._convert_messages(messages, system_instruction)
         tools = self._convert_tool_declarations(tool_declarations) if tools_enabled else None
 
-        candidate_models = self._candidate_models()
-        last_exc: Exception | None = None
+        started = perf_counter()
+        log_event("groq.request.started", model=self.model)
 
-        for idx, model_name in enumerate(candidate_models):
-            is_last = idx == len(candidate_models) - 1
-            started = perf_counter()
-            log_event("groq.request.started", model=model_name)
+        kwargs: dict[str, Any] = {
+            "model": self.model,
+            "messages": groq_messages,
+            "temperature": settings.gemini_temperature,
+        }
+        if self.model.startswith("openai/gpt-oss"):
+            kwargs["reasoning_effort"] = "low"
+        if tools:
+            kwargs["tools"] = tools
+            kwargs["tool_choice"] = "auto"
 
-            kwargs: dict[str, Any] = {
-                "model": model_name,
-                "messages": groq_messages,
-                "temperature": settings.gemini_temperature,
-            }
-            if tools:
-                kwargs["tools"] = tools
-                kwargs["tool_choice"] = "auto"
+        try:
+            res = self.client.chat.completions.create(**kwargs)
+            duration_ms = round((perf_counter() - started) * 1000, 2)
+            log_event("groq.request.completed", model=self.model, duration_ms=duration_ms)
 
-            try:
-                res = self.client.chat.completions.create(**kwargs)
-                duration_ms = round((perf_counter() - started) * 1000, 2)
-                log_event("groq.request.completed", model=model_name, duration_ms=duration_ms)
+            choice_msg = res.choices[0].message
+            content = (choice_msg.content or "").strip()
+            tool_calls = self._parse_tool_calls(choice_msg)
 
-                choice_msg = res.choices[0].message
-                content = (choice_msg.content or "").strip()
-                tool_calls = self._parse_tool_calls(choice_msg)
+            if tool_calls:
+                model_content: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": content or None,
+                    "tool_calls": [
+                        {
+                            "id": tc.call_id,
+                            "type": "function",
+                            "function": {
+                                "name": tc.name,
+                                "arguments": json.dumps(tc.arguments, default=str),
+                            },
+                        }
+                        for tc in tool_calls
+                    ],
+                }
+            else:
+                model_content = {"role": "assistant", "content": content}
 
-                if tool_calls:
-                    model_content: dict[str, Any] = {
-                        "role": "assistant",
-                        "content": content or None,
-                        "tool_calls": [
-                            {
-                                "id": tc.call_id,
-                                "type": "function",
-                                "function": {
-                                    "name": tc.name,
-                                    "arguments": json.dumps(tc.arguments, default=str),
-                                },
-                            }
-                            for tc in tool_calls
-                        ],
-                    }
-                else:
-                    model_content = {"role": "assistant", "content": content}
-
-                return AgentTurn(
-                    text=content,
-                    tool_calls=tool_calls,
-                    model_content=model_content,
-                )
-            except Exception as exc:
-                last_exc = exc
-                duration_ms = round((perf_counter() - started) * 1000, 2)
-                can_fallback = (not is_last) and self._should_fallback(exc)
-                log_event(
-                    "groq.request.failed",
-                    level=logging.WARNING if can_fallback else logging.ERROR,
-                    model=model_name,
-                    duration_ms=duration_ms,
-                    error_type=type(exc).__name__,
-                    reason=str(exc),
-                )
-                if can_fallback:
-                    log_event(
-                        "groq.fallback.triggered",
-                        from_model=model_name,
-                        to_model=candidate_models[idx + 1],
-                    )
-                    continue
-                raise
-
-        if last_exc is not None:
-            raise last_exc
-        raise RuntimeError("No Groq models configured.")
+            return AgentTurn(
+                text=content,
+                tool_calls=tool_calls,
+                model_content=model_content,
+            )
+        except Exception as exc:
+            duration_ms = round((perf_counter() - started) * 1000, 2)
+            log_event(
+                "groq.request.failed",
+                level=logging.ERROR,
+                model=self.model,
+                duration_ms=duration_ms,
+                error_type=type(exc).__name__,
+                reason=str(exc),
+            )
+            raise
 
 
 _default_groq_service: GroqService | None = None

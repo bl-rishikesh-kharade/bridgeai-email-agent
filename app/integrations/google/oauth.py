@@ -1,6 +1,7 @@
 """Local, single-user Google OAuth with an explicit connect action."""
 import base64
 from datetime import datetime
+import html as html_lib
 import json
 import logging
 import os
@@ -30,12 +31,14 @@ class _HtmlRedirectWSGIApp:
     def __call__(self, environ, start_response):
         start_response("200 OK", [("Content-type", "text/html; charset=utf-8")])
         self.last_request_uri = wsgiref.util.request_uri(environ)
+        safe_url_attr = html_lib.escape(self.return_url, quote=True)
+        safe_url_js = json.dumps(self.return_url)
         html = f"""<!DOCTYPE html>
 <html>
 <head>
   <meta charset="utf-8">
   <title>Connected - BridgeAI</title>
-  <meta http-equiv="refresh" content="0;url={self.return_url}">
+  <meta http-equiv="refresh" content="0;url={safe_url_attr}">
   <style>
     body {{
       font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
@@ -74,7 +77,7 @@ class _HtmlRedirectWSGIApp:
   <div class="card">
     <h2>Connected to Google!</h2>
     <p>Taking you directly to the BridgeAI Email Agent window...</p>
-    <a class="btn" href="{self.return_url}">Open BridgeAI</a>
+    <a class="btn" href="{safe_url_attr}">Open BridgeAI</a>
   </div>
   <script>
     try {{
@@ -82,7 +85,7 @@ class _HtmlRedirectWSGIApp:
         window.opener.location.reload();
       }}
     }} catch (e) {{}}
-    window.location.replace("{self.return_url}");
+    window.location.replace({safe_url_js});
   </script>
 </body>
 </html>"""
@@ -154,7 +157,7 @@ class GoogleOAuthManager:
             "token_uri": creds.token_uri or "https://oauth2.googleapis.com/token",
             "client_id": creds.client_id or self.client_id,
             "client_secret": creds.client_secret or self.client_secret,
-            "scopes": creds.scopes or self.scopes,
+            "scopes": list(creds.scopes) if creds.scopes else list(self.scopes),
             "expiry": creds.expiry.isoformat() if creds.expiry else None,
         }
         # Try extracting email if id_token was returned by Google token endpoint
@@ -296,7 +299,7 @@ class GoogleOAuthManager:
                     local_server.timeout = 180
                     local_server.handle_request()
                     if wsgi_app.last_request_uri:
-                        authorization_response = wsgi_app.last_request_uri.replace("http://", "https://")
+                        authorization_response = wsgi_app.last_request_uri.replace("http://", "https://", 1)
                         flow.fetch_token(authorization_response=authorization_response)
                         credentials = flow.credentials
                 finally:

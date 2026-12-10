@@ -18,7 +18,7 @@ SIGNATURE_REGEX = re.compile(
     re.IGNORECASE,
 )
 BOILERPLATE_REGEX = re.compile(
-    r"^(?:this\s+email|caution:|disclaimer:|note:|view\s+(?:in|this|page)|click\s+here|unsubscribe|copyright|\*+)\b",
+    r"^(?:this\s+email|caution:|disclaimer:|view\s+(?:in|this|page)|click\s+here|unsubscribe|copyright|\*+)\b",
     re.IGNORECASE,
 )
 URL_REGEX = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
@@ -65,8 +65,14 @@ _STYLE_SCRIPT_RE = re.compile(r"(?is)<(style|script|head)[^>]*>.*?</\1>")
 _HTML_COMMENT_RE = re.compile(r"(?s)<!--.*?-->")
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _CSS_BLOCK_RE = re.compile(r"(?s)[^{};<>\n]*\{[^}]*\}")
-_CSS_DECL_RE = re.compile(r"(?i)\b[a-z-]+\s*:\s*[^;:<\n]+;")
-_CSS_SELECTOR_RE = re.compile(r"(?:^|\s)(?:[.#][a-zA-Z0-9_-]+|\b[a-z]{1,6}\.[a-zA-Z0-9_-]+)(?=\s|$)")
+_CSS_DECL_RE = re.compile(
+    r"(?i)\b(?:display|font-family|font-size|font-weight|color|background(?:-color)?|"
+    r"margin(?:-[a-z]+)?|padding(?:-[a-z]+)?|border(?:-[a-z]+)?|width|height|"
+    r"line-height|text-align|list-style-type|vertical-align)\s*:\s*[^;:<\n]+;"
+)
+_CSS_SELECTOR_RE = re.compile(
+    r"(?:^|\s)(?:[.#][a-zA-Z0-9_-]+|\b(?:div|span|p|a|hr|br|td|tr|th|table|tbody|body|img|ul|ol|li|h[1-6])\.[a-zA-Z0-9_-]+)(?=\s|$)"
+)
 _BROKEN_URL_RE = re.compile(r"https?://\s+/\S*")
 _MEET_LINE_RE = re.compile(r"(?i)join\s+with\s+google\s+meet(?:\s*https?://\S*)?")
 _CALENDAR_INVITE_RE = re.compile(r"(?i)//\s*invitation\s+from\s+google\s+calendar:\s*https?://\S*")
@@ -214,9 +220,8 @@ def _rank_sentences_lexrank(sentences: list[str]) -> str:
     return sentences[best_idx]
 
 
-def extract_clean_summary(body: str | None, max_length: int = 250, subject: str | None = None) -> str:
+def extract_clean_summary(body: str | None, max_length: int = 250) -> str:
     """Stage 4: Complete-thought formatter returning a polished grammatical sentence without truncation."""
-    del subject  # Accepted for signature stability
     raw_sentences = _clean_body_text(body)
     if not raw_sentences:
         return ""
@@ -239,15 +244,14 @@ def extract_clean_summary(body: str | None, max_length: int = 250, subject: str 
     return f"{truncated}."
 
 
-def batch_summarize_emails(emails: list[Any], ai_service=None) -> dict[str, str]:
+def batch_summarize_emails(emails: list[Any]) -> dict[str, str]:
     """Pure local 100% offline batch summarizer. No API calls or token usage."""
-    del ai_service
     if not emails:
         return {}
     summaries = {}
     for email in emails:
         try:
-            summaries[email.id] = extract_clean_summary(email.body, subject=email.subject)
+            summaries[email.id] = extract_clean_summary(email.body)
         except Exception as exc:
             logger.warning("Local summarization failed for email %s: %s", getattr(email, "id", "unknown"), exc)
             summaries[email.id] = getattr(email, "subject", "") or ""

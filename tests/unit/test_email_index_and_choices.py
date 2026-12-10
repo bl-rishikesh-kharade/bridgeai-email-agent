@@ -5,7 +5,7 @@ from app.core.crypto import decrypt_json, encrypt_json
 from app.integrations.email.gmail_provider import GmailEmailProvider
 from app.main import create_app
 from app.schemas.email import Email
-from app.services.ai_service import AgentToolCall, AgentTurn
+from app.schemas.llm import AgentToolCall, AgentTurn
 from app.services.chat_service import ChatService, build_chat_service
 from app.services.email_tools import EmailAgentTools
 from tests.fakes import FakeEmailProvider

@@ -1,41 +1,40 @@
-# BridgeAI – Autonomous Multi-Tier AI Email & Workflow Agent
+# BridgeAI – Autonomous Email & Mailbox Intelligence Agent
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 [![React 19](https://img.shields.io/badge/React-19.0-61DAFB?logo=react&logoColor=black)](https://react.dev/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-pgvector-4169E1?logo=postgresql&logoColor=white)](https://neon.tech/)
-[![Google GenAI](https://img.shields.io/badge/Google%20GenAI-Gemini%20Flash-4285F4?logo=google&logoColor=white)](https://ai.google.dev/)
+[![Google GenAI](https://img.shields.io/badge/Google%20GenAI-Gemini%20Flash%20Lite-4285F4?logo=google&logoColor=white)](https://ai.google.dev/)
 [![Deploy: Vercel](https://img.shields.io/badge/Deploy-Vercel-000000?logo=vercel&logoColor=white)](https://bridgeai-email-agent.vercel.app)
 
-BridgeAI is a private, intelligent email and workflow assistant built on **FastAPI**, **React 19**, **Google GenAI SDK (`gemini-3.8-flash`)**, and **Neon PostgreSQL + `pgvector`**. It connects securely to Gmail via OAuth 2.0 PKCE, executes deterministic tool calling for mailbox triage and natural language queries, and maintains persistent semantic memory across sessions without hardcoded logic.
+BridgeAI is an intelligent email and workflow assistant built on **FastAPI**, **React 19**, **Google GenAI SDK (`gemini-3.1-flash-lite`)** (with optional single-model **Groq** support via `LLM_PROVIDER`), **FastEmbed (`BAAI/bge-small-en-v1.5`)**, and **Neon PostgreSQL + `pgvector`**. It connects securely to Gmail via OAuth 2.0, executes bounded tool calling for mailbox search, ranking, and summarization, and maintains persistent conversation history, response caching, and adaptive importance learning.
 
 ---
 
 ## Live Demo & Repositories
 
 - **Live Production App**: [https://bridgeai-email-agent.vercel.app](https://bridgeai-email-agent.vercel.app)
-- **GitHub Repository**: [https://github.com/rishikeshkharade/Email-Agent](https://github.com/rishikeshkharade/Email-Agent)
+- **GitHub Repository**: [https://github.com/bl-rishikesh-kharade/bridgeai-email-agent](https://github.com/bl-rishikesh-kharade/bridgeai-email-agent)
 
 ---
 
-## Key Highlights & Capabilities
+## Key Capabilities
 
-- 🤖 **Autonomous Function Calling & Safe Reasoning**: Direct integration with Google GenAI SDK using strictly typed tool declarations (`filter_unread_emails`, `search_emails`, `review_email`). Enforces a strict budget limit (`max_tool_calls = 5`) and operates with **strictly read-only permissions** (no destructive email edits, deletes, or unsolicited sending).
-- 🧠 **Dual-Tier Hybrid Memory Architecture**:
-  - **Tier 1 (Session Tab Cache)**: Client-side `sessionStorage` state preservation prevents chat loss on accidental browser refreshes (`Ctrl+R`), with immediate memory wiping on application/browser exit or via the `[ + New chat ]` button.
-  - **Tier 2 (Semantic Long-Term Vector Memory)**: Integrated **PostgreSQL with `pgvector`** (Neon Serverless). Generates **768-dimensional embeddings** via Gemini (`gemini-embedding-001`) to automatically recall cross-session user preferences (e.g. formatting preferences, frequent projects, topic context) using cosine similarity search.
-- ⚡ **Sub-50ms Fast-Path & Performance Engineering**:
-  - Pure conversational greetings (e.g. *"Hello"*, *"Good morning"*) and courtesies bypass external LLM API latency completely via a regex fast-path router (`<50ms` response time).
-  - Asynchronous non-blocking memory persistence (`ThreadPoolExecutor`) ensures zero user latency on active chat turns.
-  - Zero-token 4-stage heuristic email triage pipeline for instant client-side card summarization.
-- 🔒 **Enterprise-Grade Authentication & Security**:
-  - Multi-user Google OAuth 2.0 PKCE flow with HTTP-only, SameSite Secure session cookies.
-  - Automatic proactive background token refresh prevents workflow interruption on expired sessions.
-- 🎨 **Modern Interactive UI**:
-  - Single-page interface built with **React 19, TypeScript, and Vite**.
-  - Dynamic contextual loading indicators (`"Searching your mailbox..."`, `"Reviewing emails..."`), interactive email cards with one-click **"Join Meeting"** shortcuts, and responsive sticky navigation.
+- **Single-Model Autonomous Tool Calling**: Direct integration with Google GenAI (`gemini-3.1-flash-lite`) or Groq (`openai/gpt-oss-120b`) using strictly typed tool declarations (`query_mailbox_knowledge`, `filter_unread_emails`, `search_emails`, `list_recent_emails`, `show_emails_by_ids`, `get_email`, `review_email`, `get_mailbox_stats`). Enforces `max_tool_calls = 5` with zero silent model fallbacks.
+- **Hybrid Index, Delta Sync & Vector Search**:
+  - **PostgreSQL + `pgvector` HNSW**: Stores indexed email summaries alongside **384-dimensional local FastEmbed CPU embeddings** (`BAAI/bge-small-en-v1.5`) — zero external embedding API latency or quota cost.
+  - **Label-Only History Delta Sync**: Uses Gmail History API (`fetch_history_delta`) to reflect newly arrived mail, read/unread changes, stars, and deletions in SQL without refetching full message bodies.
+  - **Background & Cron Sync**: Runs a local background worker on startup and exposes `/api/sync/cron` + `/api/sync/now` for incremental mailbox backfill.
+- **Persistent Conversations, Caching & Adaptive Ranking**:
+  - **Conversation Persistence**: Stores multi-turn threads and active topic/sender/card context in Postgres (`conversations`, `conversation_messages`) for seamless page reloads.
+  - **Versioned Response Cache**: Caches knowledge-digest responses in `response_cache` keyed by query context and `mailbox_version`.
+  - **Adaptive Ranker (`email_ranker.py`)**: Prioritizes human correspondence, user mentions, starred threads, learned sender affinity, and topic exemplars while filtering automated/promotional bulk blasts without trusting Gmail's `IMPORTANT` label on promos.
+- **Offline Email Summarization & Meeting Detection (`email_summary.py`)**:
+  - Pure local 4-stage HTML/CSS stripper, notification wrapper cleaner, and LexRank sentence ranker.
+  - One-click **Join Meeting** extraction for Google Meet, Zoom, Microsoft Teams, and Webex links.
+- **Modern Interactive UI**:
+  - Built with **React 19, TypeScript, and Vite**, featuring dynamic `[[CHOICES]]` follow-up pills, batch **Mark as read** sync (`gmail.modify`), light/dark/system themes, and copy/retry controls.
 
 ---
 
@@ -43,41 +42,25 @@ BridgeAI is a private, intelligent email and workflow assistant built on **FastA
 
 ```mermaid
 flowchart TD
-    User([User / Browser]) <--> ReactUI[React 19 UI + sessionStorage]
+    User([User / Browser]) <--> ReactUI[React 19 UI]
     ReactUI <--> FastAPI[FastAPI Backend /agent/chat]
 
-    subgraph FastPathRouter [Latency Optimization]
-        FastAPI --> FastPath{Conversational Greeting?}
-        FastPath -- Yes (<50ms) --> FastResponse[Instant Greeting Response]
-    end
+    FastAPI --> ConvLoad[Postgres Conversations, Affinity & Semantic Memory]
+    ConvLoad --> DeltaSync[Label-Only Gmail History Delta Sync]
+    DeltaSync --> CacheCheck{Postgres response_cache<br/>matching mailbox_version?}
 
-    FastPath -- No --> MemoryRetrieval[Neon PostgreSQL pgvector<br/>Cosine Similarity Search]
-    MemoryRetrieval --> PromptGen[Dynamic Prompt Engine<br/>Temporal UTC Context + Recalled Memory]
-    PromptGen --> Gemini[Google GenAI SDK<br/>gemini-3.8-flash]
+    CacheCheck -- Hit --> FinalResp[Cached Response + Follow-up Choices]
+    CacheCheck -- Miss --> PromptGen[Adaptive System Prompt<br/>Local Timezone + Memory + Context]
 
-    Gemini <--> FunctionCalling{Autonomous Tool Call?}
-    FunctionCalling -- Yes --> GmailAPI[Gmail API Read-Only Tools]
-    GmailAPI --> Gemini
-    FunctionCalling -- No --> FinalResp[Structured Chat Response + Cards]
+    PromptGen --> LLM[Single Configured LLM<br/>Gemini 3.1 Flash Lite / Groq]
+    LLM <--> ToolLoop{Tool Call?}
+    ToolLoop -- Yes --> Tools[EmailAgentTools<br/>Hybrid pgvector Index + Gmail API]
+    Tools --> LLM
+    ToolLoop -- No --> Persist[Save Conversation Turn, Cache & Async Memory]
 
-    FinalResp --> AsyncWorker[Background Worker<br/>ThreadPoolExecutor]
-    AsyncWorker --> NeonDB[(Neon PostgreSQL<br/>chat_memories vector(768))]
+    Persist --> FinalResp
     FinalResp --> ReactUI
 ```
-
----
-
-## Tech Stack
-
-| Layer | Technologies |
-| :--- | :--- |
-| **Backend & API** | Python 3.12, FastAPI, Pydantic v2, Pydantic-Settings, Uvicorn |
-| **LLM & AI Orchestration** | Google GenAI SDK (`google-genai`), Gemini 3.8 Flash, `gemini-embedding-001` |
-| **Database & Vector RAG** | Neon Serverless PostgreSQL 18, `pgvector`, `psycopg2-binary` |
-| **Frontend** | React 19, TypeScript, Vite, CSS3 Variables, Phosphor/Lucide Icons |
-| **Integrations & Security** | Google OAuth 2.0 PKCE, Gmail API, HTTP-only Secure Cookies |
-| **Testing & Quality** | Pytest, 66 automated unit/integration tests, 100% clean passes |
-| **Deployment** | Vercel (Production Web App), Neon.tech (Managed Cloud Database) |
 
 ---
 
@@ -86,105 +69,65 @@ flowchart TD
 ```text
 bridgeai-email-agent/
 ├── app/
-│   ├── api/routes/            # API endpoints (chat, auth, memory, emails)
-│   ├── core/                  # Configuration, logging, session cookie management
-│   ├── integrations/          # Gmail API provider & OAuth token handling
-│   ├── prompts/               # Evergreen system prompts & temporal context calculators
-│   ├── schemas/               # Pydantic models for request/response validation
-│   ├── services/              # AI service, email tools, memory service, heuristics
-│   └── static/react-ui/       # Production compiled React frontend assets
-├── frontend/                  # React 19 + TypeScript frontend source code
-│   ├── src/components/        # Navbar, MessageList, EmailCard, PromptBar
-│   ├── src/styles.css         # Modern dark-mode styling
+│   ├── api/routes/            # FastAPI routes (agent, auth, sync, health)
+│   ├── core/                  # Config, Postgres pool/HNSW, FastEmbed, crypto, logger, session
+│   ├── integrations/          # Gmail REST provider & Google OAuth 2.0 manager
+│   ├── prompts/               # Adaptive agent system prompt & email analysis prompt
+│   ├── schemas/               # Pydantic request/response models & shared LLM dataclasses
+│   ├── services/              # Chat orchestrator, Gemini/Groq clients, tools, index, ranker, sync
+│   └── static/react-ui/       # Compiled React production assets served by FastAPI
+├── docs/
+│   ├── ARCHITECTURE.md        # Architecture & request-flow overview
+│   └── SETUP.md               # Windows / macOS / Linux local setup guide
+├── frontend/                  # React 19 + TypeScript + Vite source
+│   ├── src/components/        # BrandLogo, Navbar, ChatComposer, EmailActionToolbar, EmailCard, SettingsMenu
 │   └── package.json
-├── tests/                     # 66 comprehensive automated pytest test suites
-│   ├── agent/                 # Chat service & tool-calling flow tests
-│   ├── api/                   # FastAPI route integration tests
-│   ├── integration/           # Gmail API & OAuth tests
-│   └── unit/                  # Config, signals, summaries, memory tests
-├── .env.example               # Environment variables template
-├── requirements.txt           # Python backend dependencies
-├── vercel.json                # Vercel serverless deployment configuration
-└── README.md
+├── tests/                     # Automated pytest suite (agent, api, integration, unit)
+├── .env.example               # Environment configuration template
+├── MANIFEST.in                # Source packaging manifest
+├── pyproject.toml             # Package metadata & pytest configuration
+├── requirements.txt           # Python runtime dependencies
+├── run.py                     # Local Uvicorn entry point
+└── vercel.json                # Vercel deployment & daily cron configuration
 ```
 
 ---
 
 ## Getting Started Locally
 
-### 1. Prerequisites
-- **Python 3.11+** (Python 3.12 recommended)
-- **Node.js 18+** & **npm** (for building frontend)
-- A **Google Cloud Console Project** with Gmail API enabled and OAuth credentials configured.
-- A free **Neon.tech** PostgreSQL database (or local PostgreSQL with `pgvector`).
+See [docs/SETUP.md](docs/SETUP.md) for full Windows and macOS/Linux instructions.
 
-### 2. Clone the Repository
-```bash
-git clone https://github.com/rishikeshkharade/Email-Agent.git
-cd Email-Agent
-```
+### Quick Start
 
-### 3. Backend Setup
-Create and activate a virtual environment:
-```bash
-python -m venv .venv
-
-# On Windows:
-.venv\Scripts\activate
-# On Linux / macOS:
-source .venv/bin/activate
-
-# Install dependencies:
-pip install -r requirements.txt
-```
-
-### 4. Configuration (`.env`)
-Copy `.env.example` to `.env` and fill in your values:
-```bash
-cp .env.example .env
-```
-Key configuration items:
-```ini
-ENVIRONMENT=development
-LOG_LEVEL=INFO
-APP_PORT=8001
-GEMINI_API_KEY=your_google_ai_studio_api_key
-GEMINI_MODEL=gemini-3.8-flash
-
-# Google OAuth Credentials (for local desktop OAuth flow):
-OAUTH_CREDENTIALS_PATH=credentials/credentials.json
-OAUTH_TOKEN_PATH=token.json
-
-# Neon PostgreSQL + pgvector Connection:
-DATABASE_URL=postgresql://user:password@ep-xxxx.neon.tech/neondb?sslmode=require
-```
-
-### 5. Frontend Build (Optional if modifying UI)
-```bash
-cd frontend
-npm install
-npm run build
-cd ..
-```
-The compiled output is automatically bundled into `app/static/react-ui/` for FastAPI to serve.
-
-### 6. Run the Application
-```bash
-uvicorn app.main:app --port 8001 --reload
-```
-Open your browser at `http://localhost:8001`.
+1. **Create a virtual environment & install dependencies**
+   ```bash
+   python -m venv .venv
+   # Windows: .venv\Scripts\activate
+   # macOS/Linux: source .venv/bin/activate
+   pip install -r requirements.txt
+   ```
+2. **Configure environment (`.env`)**
+   ```bash
+   cp .env.example .env
+   ```
+   Set `GEMINI_API_KEY` (or set `LLM_PROVIDER=groq` + `GROQ_API_KEY`) and optionally `DATABASE_URL` (Neon PostgreSQL + `pgvector`) and `TOKEN_ENCRYPTION_KEY`.
+   Place your Google Cloud OAuth **Desktop app** JSON at `credentials/credentials.json` (or configure `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `GOOGLE_REDIRECT_URI` for web OAuth).
+3. **Run the server**
+   ```bash
+   python run.py
+   ```
+   Open `http://127.0.0.1:8000` in your browser.
 
 ---
 
 ## Running Automated Tests
 
-Run the full pytest suite (66 tests covering tools, providers, temporal arithmetic, and vector memory):
 ```bash
-pytest tests/ -v
+pytest -q
 ```
 
 ---
 
 ## License
 
-This project is licensed under the MIT License. See [LICENSE](LICENSE) for details.
+This project is open source under the MIT License.

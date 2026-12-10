@@ -39,6 +39,7 @@ export const Navbar: React.FC<NavbarProps> = ({
         className="brand"
         type="button"
         onClick={onResetChat}
+        disabled={busy}
         aria-label="BridgeAI by BridgeLabz home - start new chat"
       >
         <span className="brand-mark">

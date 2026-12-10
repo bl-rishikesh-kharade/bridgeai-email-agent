@@ -34,12 +34,28 @@ export type SuggestedChoice = {
 
 export type ChatResponse = {
   response: string;
+  conversation_id?: string | null;
   email_options?: ChatEmailOption[];
   suggested_choices?: SuggestedChoice[];
   referenced_email_ids?: string[];
   used_recent_window?: boolean;
   auth_required?: boolean;
   detail?: string;
+};
+
+export type ConversationHistoryMessage = {
+  id: string;
+  role: "user" | "assistant";
+  text: string;
+  created_at?: string | null;
+  email_options?: ChatEmailOption[];
+  suggested_choices?: SuggestedChoice[];
+  referenced_email_ids?: string[];
+};
+
+export type ConversationHistoryResponse = {
+  conversation_id: string;
+  messages: ConversationHistoryMessage[];
 };
 
 export type Message = {

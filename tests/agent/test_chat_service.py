@@ -1,6 +1,6 @@
 from app.schemas.email import Email
+from app.schemas.llm import AgentToolCall, AgentTurn
 from app.services.chat_service import build_chat_service
-from app.services.ai_service import AgentToolCall, AgentTurn
 from tests.fakes import FakeEmailProvider
 
 

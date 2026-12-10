@@ -233,7 +233,7 @@ class EmailAgentTools:
                 s_email = extract_sender_address(getattr(item, "sender", None))
                 s_name = getattr(item, "sender_name", None)
                 subj = getattr(item, "subject", "") or ""
-                summ = extract_clean_summary(getattr(item, "body", "") or "", max_length=200, subject=subj)
+                summ = extract_clean_summary(getattr(item, "body", "") or "", max_length=200)
             if s_email and "@" in s_email and s_email != user_email.lower():
                 events.append({"sender_email": s_email, "display_name": s_name, "chat_delta": 1})
             if exemplar_text is None and (subj or summ):
@@ -275,7 +275,7 @@ class EmailAgentTools:
             "is_unread": not email.is_read,
             "is_automated": is_automated_sender(str(email.sender)),
             "priority": priority,
-            "compact_summary": extract_clean_summary(email.body, max_length=max_summary, subject=email.subject)
+            "compact_summary": extract_clean_summary(email.body, max_length=max_summary)
             or email.subject,
         }
 
@@ -327,13 +327,14 @@ class EmailAgentTools:
         sender_affinity: dict[str, float],
     ) -> list[dict[str, Any]]:
         pool_limit = min(settings.max_email_list_limit, 60)
-        try:
-            raw_pool = (
-                provider.list_filtered_emails("unread", limit=pool_limit)
-                if args.unread_only
-                else provider.list_emails(limit=pool_limit)
-            )
-        except Exception:
+        if args.unread_only:
+            try:
+                raw_pool = provider.list_filtered_emails("unread", limit=pool_limit)
+            except GmailAuthorizationError:
+                raise
+            except Exception:
+                raw_pool = [e for e in provider.list_emails(limit=pool_limit) if not e.is_read]
+        else:
             raw_pool = provider.list_emails(limit=pool_limit)
         ranked = filter_and_rank_emails(
             raw_pool,
@@ -442,7 +443,7 @@ class EmailAgentTools:
                 provider, user_email, args.email_ids, user_name, sender_affinity,
             )
         else:
-            # Stage 2: Unified PostgreSQL + pgvector retriever (non-blocking delta refresh when warm)
+            # Stage 2: Unified PostgreSQL + pgvector retriever (fast pre-query label delta + background backfill)
             if self.index_service and self.index_service.is_available():
                 source = "email_index_pgvector"
                 state = self.index_service.get_sync_state(user_email)
@@ -456,6 +457,8 @@ class EmailAgentTools:
                         include_backfill=True,
                     )
                 else:
+                    if hasattr(self.index_service, "sync_label_delta"):
+                        self.index_service.sync_label_delta(user_email, provider, min_interval_seconds=12)
                     self._sync_executor.submit(self._background_delta_sync, user_email, provider)
 
                 search_kwargs = {
@@ -496,7 +499,7 @@ class EmailAgentTools:
                         provider, user_email, args, exclude_senders, exclude_keywords, user_name,
                         sender_affinity,
                     )
-                elif args.only_important or args.unread_only:
+                else:
                     matches = self._knowledge_from_priority(
                         provider, user_email, args, exclude_senders, exclude_keywords, user_name,
                         sender_affinity,
@@ -507,13 +510,17 @@ class EmailAgentTools:
             self._record_chat_engagement(request_context, matches, record_exemplar=True)
 
         matched_ids = [m["gmail_message_id"] for m in matches if m.get("gmail_message_id")]
+        unread_count = sum(1 for m in matches if m.get("is_unread"))
         return ToolOutcome(
             {
                 "source": source,
                 "topic_query": args.topic_query,
                 "sender": args.sender,
                 "days_back": args.days_back,
+                "unread_only": args.unread_only,
                 "count": len(matches),
+                "unread_count": unread_count,
+                "read_count": len(matches) - unread_count,
                 "older_available": older_available,
                 "matched_ids": matched_ids,
                 "matches": matches,
@@ -525,10 +532,7 @@ class EmailAgentTools:
     def _show_emails_by_ids(self, args: ShowEmailsArgs, request_context: dict[str, Any]) -> ToolOutcome:
         provider = self._resolve_provider(request_context)
         user_name = derive_user_signal_name(request_context.get("user_email"))
-        target_ids = list(args.email_ids or []) or list(request_context.get("context_email_ids") or [])
-        if not target_ids:
-            return ToolOutcome({"error": "No matching email IDs were specified to display."})
-        emails = self._fetch_emails_by_ids(provider, target_ids)
+        emails = self._fetch_emails_by_ids(provider, args.email_ids)
         sender_affinity = dict(request_context.get("sender_affinity") or {})
         ranked = filter_and_rank_emails(
             emails,
@@ -545,7 +549,8 @@ class EmailAgentTools:
     def _list_emails(self, args: ListEmailsArgs, request_context: dict[str, Any]) -> ToolOutcome:
         provider = self._resolve_provider(request_context)
         user_name = derive_user_signal_name(request_context.get("user_email"))
-        fetch_limit = min(args.limit, settings.max_email_list_limit)
+        has_exclusions = bool(args.exclude_senders or args.exclude_keywords)
+        fetch_limit = min(args.limit * 2 if has_exclusions else args.limit, settings.max_email_list_limit)
         if args.folder:
             if self._supports_kwarg(provider.list_filtered_emails, "include_spam_trash"):
                 raw = provider.list_filtered_emails(
@@ -582,15 +587,17 @@ class EmailAgentTools:
         need_spam_trash = args.include_spam_trash or any(
             tok in q_low for tok in ("in:spam", "in:trash", "in:anywhere", "label:spam", "label:trash", "is:spam", "is:trash")
         )
+        has_post_filter = bool(args.exclude_senders or args.exclude_keywords or args.unread_only)
+        fetch_limit = min(args.limit * 2 if has_post_filter else args.limit, settings.max_email_list_limit)
         if self._supports_kwarg(provider.search_emails, "include_spam_trash"):
             raw = provider.search_emails(
                 args.query,
-                limit=args.limit,
+                limit=fetch_limit,
                 sender_only=args.sender_only,
                 include_spam_trash=need_spam_trash,
             )
         else:
-            raw = provider.search_emails(args.query, limit=args.limit, sender_only=args.sender_only)
+            raw = provider.search_emails(args.query, limit=fetch_limit, sender_only=args.sender_only)
         if args.unread_only:
             raw = [e for e in raw if not e.is_read]
         sender_affinity = dict(request_context.get("sender_affinity") or {})
@@ -604,7 +611,9 @@ class EmailAgentTools:
             sender_affinity=sender_affinity,
         )
         if ranked:
-            self._record_chat_engagement(request_context, [em for em, _ in ranked], record_exemplar=True)
+            self._record_chat_engagement(
+                request_context, [em for em, _ in ranked], record_exemplar=not need_spam_trash
+            )
         payload = {
             "query": args.query,
             "unread_only": args.unread_only,
@@ -650,8 +659,10 @@ class EmailAgentTools:
         pool_limit = min(settings.max_email_list_limit, 100)
         try:
             unread_pool = provider.list_filtered_emails("unread", limit=pool_limit)
+        except GmailAuthorizationError:
+            raise
         except Exception:
-            unread_pool = provider.list_emails(limit=pool_limit)
+            unread_pool = [e for e in provider.list_emails(limit=pool_limit) if not e.is_read]
 
         sender_affinity = dict(request_context.get("sender_affinity") or {})
         ranked = filter_and_rank_emails(

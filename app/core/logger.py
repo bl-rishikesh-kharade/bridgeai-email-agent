@@ -20,8 +20,8 @@ _SAFE_FIELDS = (
     "environment", "log_file", "tool_name", "reason",
     "cause_type", "winerror", "errno",
     "user_email", "has_vector", "database", "count", "deleted_count",
-    "embedding_model", "from_type", "to_dim", "rule_type", "accounts",
-    "total_evaluated", "matched_count", "critical_count", "high_count",
+    "skipped_count", "embedding_model", "from_type", "to_dim", "accounts",
+    "total_evaluated", "matched_count", "high_count",
     "from_model", "to_model",
 )
 
@@ -84,14 +84,15 @@ if not logger.handlers:
     console = _SafeStreamHandler(sys.stdout)
     console.setFormatter(formatter)
     logger.addHandler(console)
-    try:
-        log_path = _default_log_path()
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        file_handler = RotatingFileHandler(
-            log_path, maxBytes=5 * 1024 * 1024, backupCount=4, encoding="utf-8",
-        )
-        file_handler.setFormatter(formatter)
-        logger.addHandler(file_handler)
-        log_event("logging.file.enabled", log_file=str(log_path))
-    except OSError as exc:
-        logger.warning("Persistent log file unavailable; continuing with console logging (error_type=%s)", type(exc).__name__)
+    if not os.environ.get("VERCEL"):
+        try:
+            log_path = _default_log_path()
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            file_handler = RotatingFileHandler(
+                log_path, maxBytes=5 * 1024 * 1024, backupCount=4, encoding="utf-8",
+            )
+            file_handler.setFormatter(formatter)
+            logger.addHandler(file_handler)
+            log_event("logging.file.enabled", log_file=str(log_path))
+        except OSError as exc:
+            logger.warning("Persistent log file unavailable; continuing with console logging (error_type=%s)", type(exc).__name__)

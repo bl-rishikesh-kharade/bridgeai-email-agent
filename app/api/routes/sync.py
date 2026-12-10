@@ -26,10 +26,6 @@ def _is_authorized_cron(request: Request) -> bool:
     if cron_header and hmac.compare_digest(cron_header, expected):
         return True
 
-    query_secret = (request.query_params.get("secret") or "").strip()
-    if query_secret and hmac.compare_digest(query_secret, expected):
-        return True
-
     return False
 
 
@@ -72,7 +68,7 @@ def build_router(oauth_manager, email_provider):
         return {
             "synced": bool(result.get("synced")),
             "indexed": int(result.get("indexed", 0)),
-            "indexed_count": int(result.get("indexed_count", 0)),
+            "indexed_count": result.get("indexed_count") if "indexed_count" in result else None,
             "backfill_completed": bool(result.get("backfill_completed", False)),
         }
 

@@ -27,18 +27,18 @@ from app.core.embeddings import (
 from app.core.logger import log_event, logger
 from app.schemas.email import Email
 from app.services.email_ranker import (
+    _AUTOMATED_SENDER_RE,
+    _SUBJ_PREFIX_RE,
+    _UNSUBSCRIBE_RE,
     PRIORITY_RANKS,
     deduplicate_automated_results,
     evaluate_email_importance,
     extract_sender_address,
     is_automated_sender,
+    lookup_sender_affinity,
 )
 from app.services.email_summary import extract_clean_summary, extract_meeting_url
 from app.services.memory_service import memory_service as default_memory_service
-
-_BOILERPLATE_SUBJ_PREFIX = re.compile(r"^(?:(?:re|fw|fwd)\s*:\s*)+", re.IGNORECASE)
-_BULK_ADDR_RE = re.compile(r"(no[-_.]?reply|newsletter|marketing|promo|digest|updates@|notifications@)", re.IGNORECASE)
-_UNSUBSCRIBE_RE = re.compile(r"\b(unsubscribe|opt[\s-]?out|view in browser|manage preferences)\b", re.IGNORECASE)
 
 
 def _build_whole_word_regex(query: str) -> str:
@@ -50,6 +50,21 @@ def _build_whole_word_regex(query: str) -> str:
     prefix = r"\m" if tokens[0][0].isalnum() else ""
     suffix = r"\M" if tokens[-1][-1].isalnum() else ""
     return f"{prefix}{joined}{suffix}"
+
+
+def _build_token_any_regex(query: str) -> str:
+    """Build a whole-word OR regex across query tokens so multi-word natural phrasing still matches."""
+    tokens = [t for t in re.split(r"\s+", query.strip()) if len(t) >= 2]
+    if not tokens:
+        return _build_whole_word_regex(query)
+    if len(tokens) == 1:
+        return _build_whole_word_regex(tokens[0])
+    parts = []
+    for tok in tokens[:8]:
+        prefix = r"\m" if tok[0].isalnum() else ""
+        suffix = r"\M" if tok[-1].isalnum() else ""
+        parts.append(f"{prefix}{re.escape(tok)}{suffix}")
+    return "|".join(parts)
 
 
 def _empty_sync_state() -> dict[str, Any]:
@@ -73,7 +88,7 @@ def _derive_sender_name(sender_email: str, sender_name: str | None = None) -> st
 def _extract_topic_keywords(subject: str | None) -> str:
     if not subject:
         return ""
-    return _BOILERPLATE_SUBJ_PREFIX.sub("", subject).strip()[:300]
+    return _SUBJ_PREFIX_RE.sub("", subject).strip()[:300]
 
 
 def _build_embedding_text(
@@ -101,6 +116,7 @@ class EmailIndexService:
         self.memory_service = memory_service if memory_service is not None else default_memory_service
         self._client: Any = None
         self._sync_locks: dict[str, threading.Lock] = {}
+        self._last_delta_check_at: dict[str, datetime] = {}
         self._global_lock = threading.Lock()
         self._initialized = False
         if self.database_url and HAS_POSTGRES:
@@ -320,6 +336,7 @@ class EmailIndexService:
         backfill_page_token: str | None = None,
         update_backfill_token: bool = False,
         backfill_completed: bool | None = None,
+        touch_last_synced: bool = True,
     ) -> None:
         if not self.is_available() or not user_email:
             return
@@ -337,13 +354,13 @@ class EmailIndexService:
                             user_email, last_history_id, backfill_page_token,
                             backfill_completed, indexed_count, last_synced_at, updated_at
                         )
-                        VALUES (%s, %s, %s, %s, %s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                        VALUES (%s, %s, %s, %s, %s, CASE WHEN %s THEN CURRENT_TIMESTAMP ELSE NULL END, CURRENT_TIMESTAMP)
                         ON CONFLICT (user_email) DO UPDATE SET
                             last_history_id = COALESCE(%s, mailbox_sync_state.last_history_id),
                             backfill_page_token = CASE WHEN %s THEN %s ELSE mailbox_sync_state.backfill_page_token END,
                             backfill_completed = COALESCE(%s, mailbox_sync_state.backfill_completed),
                             indexed_count = %s,
-                            last_synced_at = CURRENT_TIMESTAMP,
+                            last_synced_at = CASE WHEN %s THEN CURRENT_TIMESTAMP ELSE mailbox_sync_state.last_synced_at END,
                             updated_at = CURRENT_TIMESTAMP;
                         """,
                         (
@@ -352,11 +369,13 @@ class EmailIndexService:
                             backfill_page_token,
                             bool(backfill_completed) if backfill_completed is not None else False,
                             total_count,
+                            touch_last_synced,
                             last_history_id,
                             update_backfill_token,
                             backfill_page_token,
                             backfill_completed,
                             total_count,
+                            touch_last_synced,
                         ),
                     )
                 conn.commit()
@@ -398,7 +417,7 @@ class EmailIndexService:
             sender_email = (getattr(email, "sender", "") or "unknown")[:255]
             sender_name = _derive_sender_name(sender_email, getattr(email, "sender_name", None))
             body = getattr(email, "body", "") or ""
-            compact = extract_clean_summary(body, max_length=280, subject=subject)
+            compact = extract_clean_summary(body, max_length=280)
             if not compact:
                 compact = subject[:260]
             has_meet = bool(extract_meeting_url(body))
@@ -515,15 +534,16 @@ class EmailIndexService:
         if "STARRED" in labels:
             return True
         aff_map = sender_affinity or {}
-        if aff_map.get(sender_addr, 0.0) > 0.0:
+        aff_score = lookup_sender_affinity(sender_raw, aff_map)
+        if aff_score > 0.0:
             return True
 
         # Drop promotional/social/automated newsletter blasts before consuming vector DB space
         if labels & {"CATEGORY_PROMOTIONS", "CATEGORY_SOCIAL"}:
             return False
-        if _BULK_ADDR_RE.search(sender_addr) and _UNSUBSCRIBE_RE.search(body_snippet):
+        if is_automated_sender(sender_addr) and _UNSUBSCRIBE_RE.search(body_snippet):
             return False
-        if aff_map.get(sender_addr, 0.0) <= -0.35:
+        if aff_score <= -0.35:
             return False
         return True
 
@@ -594,6 +614,243 @@ class EmailIndexService:
             logger.debug("Sent affinity seeding skipped: %s", exc)
         return 0
 
+    def mark_emails_read(self, user_email: str, gmail_ids: list[str]) -> int:
+        """Immediately mark emails read in Postgres email_index and invalidate cached digests."""
+        clean_ids = [str(mid).strip() for mid in (gmail_ids or []) if str(mid).strip()]
+        if not self.is_available() or not user_email or not clean_ids:
+            return 0
+        try:
+            with self._get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        UPDATE email_index
+                        SET is_unread = FALSE,
+                            labels = array_remove(COALESCE(labels, ARRAY[]::TEXT[]), 'UNREAD'),
+                            updated_at = CURRENT_TIMESTAMP
+                        WHERE user_email = %s AND gmail_message_id = ANY(%s);
+                        """,
+                        (user_email, clean_ids),
+                    )
+                    updated = cur.rowcount
+                conn.commit()
+            if self.memory_service and hasattr(self.memory_service, "invalidate_user_cache"):
+                self.memory_service.invalidate_user_cache(user_email)
+            return updated
+        except Exception as exc:
+            logger.debug("Failed to update read status in email_index: %s", exc)
+            return 0
+
+    def get_mailbox_version(self, user_email: str) -> str:
+        """Return a fast fingerprint combining last_history_id, indexed_count, and unread_count for cache validation."""
+        if not self.is_available() or not user_email:
+            return "no_db"
+        try:
+            with self._get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT
+                            (SELECT last_history_id FROM mailbox_sync_state WHERE user_email = %s),
+                            (SELECT COUNT(*) FROM email_index WHERE user_email = %s),
+                            (SELECT COUNT(*) FROM email_index WHERE user_email = %s AND is_unread = TRUE);
+                        """,
+                        (user_email, user_email, user_email),
+                    )
+                    row = cur.fetchone()
+            if not row:
+                return "empty"
+            return f"{row[0] or 'none'}:{int(row[1] or 0)}:{int(row[2] or 0)}"
+        except Exception:
+            return "unknown"
+
+    def _apply_label_delta_sql(
+        self,
+        user_email: str,
+        label_added: dict[str, set[str]],
+        label_removed: dict[str, set[str]],
+    ) -> list[str]:
+        """Update UNREAD/STARRED labels directly in SQL without re-fetching bodies or re-embedding; return missing IDs."""
+        all_ids = sorted(set(label_added.keys()) | set(label_removed.keys()))
+        if not self.is_available() or not user_email or not all_ids:
+            return []
+        existing = self._get_existing_ids(user_email, all_ids)
+        missing_ids = [mid for mid in all_ids if mid not in existing]
+
+        unread_added = [mid for mid in existing if "UNREAD" in label_added.get(mid, ())]
+        unread_removed = [mid for mid in existing if "UNREAD" in label_removed.get(mid, ())]
+        starred_added = [mid for mid in existing if "STARRED" in label_added.get(mid, ())]
+        starred_removed = [mid for mid in existing if "STARRED" in label_removed.get(mid, ())]
+
+        try:
+            if unread_added or unread_removed or starred_added or starred_removed:
+                with self._get_connection() as conn:
+                    with conn.cursor() as cur:
+                        if unread_removed:
+                            cur.execute(
+                                """
+                                UPDATE email_index
+                                SET is_unread = FALSE,
+                                    labels = array_remove(COALESCE(labels, ARRAY[]::TEXT[]), 'UNREAD'),
+                                    updated_at = CURRENT_TIMESTAMP
+                                WHERE user_email = %s AND gmail_message_id = ANY(%s);
+                                """,
+                                (user_email, unread_removed),
+                            )
+                        if unread_added:
+                            cur.execute(
+                                """
+                                UPDATE email_index
+                                SET is_unread = TRUE,
+                                    labels = CASE
+                                        WHEN 'UNREAD' = ANY(COALESCE(labels, ARRAY[]::TEXT[])) THEN labels
+                                        ELSE array_append(COALESCE(labels, ARRAY[]::TEXT[]), 'UNREAD')
+                                    END,
+                                    updated_at = CURRENT_TIMESTAMP
+                                WHERE user_email = %s AND gmail_message_id = ANY(%s);
+                                """,
+                                (user_email, unread_added),
+                            )
+                        if starred_removed:
+                            cur.execute(
+                                """
+                                UPDATE email_index
+                                SET labels = array_remove(COALESCE(labels, ARRAY[]::TEXT[]), 'STARRED'),
+                                    updated_at = CURRENT_TIMESTAMP
+                                WHERE user_email = %s AND gmail_message_id = ANY(%s);
+                                """,
+                                (user_email, starred_removed),
+                            )
+                        if starred_added:
+                            cur.execute(
+                                """
+                                UPDATE email_index
+                                SET labels = CASE
+                                        WHEN 'STARRED' = ANY(COALESCE(labels, ARRAY[]::TEXT[])) THEN labels
+                                        ELSE array_append(COALESCE(labels, ARRAY[]::TEXT[]), 'STARRED')
+                                    END,
+                                    updated_at = CURRENT_TIMESTAMP
+                                WHERE user_email = %s AND gmail_message_id = ANY(%s);
+                                """,
+                                (user_email, starred_added),
+                            )
+                    conn.commit()
+        except Exception as exc:
+            logger.debug("Label-only SQL delta update failed: %s", exc)
+        return missing_ids
+
+    def _run_history_delta(
+        self,
+        user_email: str,
+        provider: Any,
+        last_hist_id: str,
+        *,
+        max_new: int = 100,
+    ) -> tuple[int, int, str | None, bool]:
+        """Apply fast history delta (label flips in SQL + new message ingest) and return (indexed, skipped, new_hist_id, expired_404)."""
+        if hasattr(provider, "fetch_history_delta"):
+            delta = provider.fetch_history_delta(last_hist_id, max_results=max_new)
+            if delta.get("expired_404"):
+                return 0, 0, None, True
+            deleted_ids = delta.get("deleted_ids") or []
+            if deleted_ids:
+                self.delete_emails(user_email, deleted_ids)
+
+            label_added = delta.get("label_added") or {}
+            label_removed = delta.get("label_removed") or {}
+            missing_label_ids = self._apply_label_delta_sql(user_email, label_added, label_removed)
+
+            to_fetch = list(delta.get("added_ids") or [])
+            seen = set(to_fetch)
+            for mid in missing_label_ids:
+                if mid not in seen and ({"UNREAD", "STARRED"} & set(label_added.get(mid, ()))):
+                    seen.add(mid)
+                    to_fetch.append(mid)
+
+            indexed = 0
+            skipped = 0
+            if to_fetch:
+                emails = provider.fetch_emails_by_ids(to_fetch[:max_new])
+                kept, skipped = self._filter_emails_for_ingest(user_email, emails)
+                indexed = self.index_emails(user_email, kept)
+
+            if (deleted_ids or label_added or label_removed or indexed) and self.memory_service and hasattr(
+                self.memory_service, "invalidate_user_cache"
+            ):
+                self.memory_service.invalidate_user_cache(user_email)
+            return indexed, skipped, delta.get("latest_history_id") or last_hist_id, False
+
+        upsert_ids, deleted_ids, latest_hist, expired_404 = provider.fetch_history_changes(
+            last_hist_id,
+            max_results=max_new,
+        )
+        if expired_404:
+            return 0, 0, None, True
+        if deleted_ids:
+            self.delete_emails(user_email, deleted_ids)
+        indexed = 0
+        skipped = 0
+        if upsert_ids:
+            emails = provider.fetch_emails_by_ids(upsert_ids[:max_new])
+            kept, skipped = self._filter_emails_for_ingest(user_email, emails)
+            indexed = self.index_emails(user_email, kept)
+        if (deleted_ids or indexed) and self.memory_service and hasattr(self.memory_service, "invalidate_user_cache"):
+            self.memory_service.invalidate_user_cache(user_email)
+        return indexed, skipped, latest_hist or last_hist_id, False
+
+    def sync_label_delta(
+        self,
+        user_email: str,
+        provider: Any,
+        *,
+        min_interval_seconds: int = 12,
+    ) -> bool:
+        """Fast pre-query check so read/unread toggles and newly arrived emails reflect immediately."""
+        if (
+            not self.is_available()
+            or not user_email
+            or provider is None
+            or not hasattr(provider, "fetch_history_changes")
+        ):
+            return False
+
+        lock = self._get_lock(user_email)
+        if not lock.acquire(blocking=False):
+            return False
+        try:
+            state = self.get_sync_state(user_email)
+            last_hist_id = state.get("last_history_id")
+            if not last_hist_id:
+                return False
+            now = datetime.now(timezone.utc)
+            last_synced = state.get("last_synced_at")
+            if last_synced is not None and last_synced.tzinfo is None:
+                last_synced = last_synced.replace(tzinfo=timezone.utc)
+            last_delta = self._last_delta_check_at.get(user_email)
+            recent_ref = last_synced
+            if last_delta is not None and (recent_ref is None or last_delta > recent_ref):
+                recent_ref = last_delta
+            if min_interval_seconds > 0 and recent_ref is not None:
+                if (now - recent_ref).total_seconds() < min_interval_seconds:
+                    return False
+            self._last_delta_check_at[user_email] = now
+
+            _, _, new_hist_id, expired_404 = self._run_history_delta(
+                user_email, provider, last_hist_id, max_new=40,
+            )
+            if expired_404:
+                return False
+            if new_hist_id and new_hist_id != last_hist_id:
+                self._update_sync_state(
+                    user_email, last_history_id=new_hist_id, touch_last_synced=False
+                )
+            return True
+        except Exception as exc:
+            logger.debug("Fast label delta check skipped for %s: %s", user_email, exc)
+            return False
+        finally:
+            lock.release()
+
     def sync_user_mailbox(
         self,
         user_email: str,
@@ -633,10 +890,14 @@ class EmailIndexService:
 
             # 1. Incremental Delta Sync for new/updated emails
             if last_hist_id:
-                upsert_ids, deleted_ids, latest_hist, expired_404 = provider.fetch_history_changes(
+                idx_delta, skip_delta, delta_hist_id, expired_404 = self._run_history_delta(
+                    user_email,
+                    provider,
                     last_hist_id,
-                    max_results=max_new,
+                    max_new=max_new,
                 )
+                indexed_total += idx_delta
+                skipped_noise_total += skip_delta
                 if expired_404:
                     fallback_query = "newer_than:14d"
                     if state.get("last_synced_at"):
@@ -654,14 +915,7 @@ class EmailIndexService:
                         indexed_total += self.index_emails(user_email, kept)
                     new_hist_id = provider.get_profile_history_id()
                 else:
-                    if deleted_ids:
-                        self.delete_emails(user_email, deleted_ids)
-                    if upsert_ids:
-                        emails = provider.fetch_emails_by_ids(upsert_ids[:max_new])
-                        kept, skipped = self._filter_emails_for_ingest(user_email, emails)
-                        skipped_noise_total += skipped
-                        indexed_total += self.index_emails(user_email, kept)
-                    new_hist_id = latest_hist or last_hist_id
+                    new_hist_id = delta_hist_id or last_hist_id
             else:
                 self._seed_sent_sender_affinity(user_email, provider)
                 new_hist_id = provider.get_profile_history_id()
@@ -744,7 +998,13 @@ class EmailIndexService:
             emails = provider.list_emails(min(limit, 50), query=gmail_q, include_spam_trash=False)
             if not emails:
                 return 0
-            kept, _ = self._filter_emails_for_ingest(user_email, emails)
+            already = self._get_existing_ids(
+                user_email, [str(e.id) for e in emails if getattr(e, "id", None)]
+            )
+            fresh = [e for e in emails if str(getattr(e, "id", "")) not in already]
+            if not fresh:
+                return 0
+            kept, _ = self._filter_emails_for_ingest(user_email, fresh)
             if not kept:
                 return 0
             return self.index_emails(user_email, kept)
@@ -758,6 +1018,7 @@ class EmailIndexService:
         *,
         user_email: str = "user",
         only_important: bool = False,
+        has_topic_query: bool = False,
         limit: int = 15,
         user_name_override: str | None = None,
         sender_affinity: dict[str, float] | None = None,
@@ -825,6 +1086,9 @@ class EmailIndexService:
                 reverse=True,
             )
             trimmed = matches[:limit]
+        elif has_topic_query:
+            matches.sort(key=lambda m: (round(m["score"], 2), m["_ts"]), reverse=True)
+            trimmed = deduplicate_automated_results(matches, limit)
         else:
             matches.sort(key=lambda m: (m["_ts"], m["score"]), reverse=True)
             trimmed = deduplicate_automated_results(matches, limit)
@@ -900,6 +1164,7 @@ class EmailIndexService:
 
         sql_limit = min(max(limit * 4, 80), 200)
         word_rx = _build_whole_word_regex(clean_topic) if clean_topic else ""
+        token_rx = _build_token_any_regex(clean_topic) if clean_topic else ""
 
         try:
             with self._get_connection() as conn:
@@ -910,10 +1175,36 @@ class EmailIndexService:
                     older_available = False
                     if days_back and days_back > 0:
                         cutoff = datetime.now(timezone.utc) - timedelta(days=days_back)
-                        cur.execute(
-                            f"SELECT EXISTS(SELECT 1 FROM email_index WHERE {base_where} AND received_at < %s);",
-                            [*params, cutoff],
-                        )
+                        if query_vec and word_rx:
+                            cur.execute(
+                                f"""
+                                SELECT EXISTS(
+                                    SELECT 1 FROM email_index
+                                    WHERE {base_where} AND received_at < %s
+                                      AND (
+                                          (COALESCE(subject, '') || ' ' || COALESCE(compact_summary, '') || ' ' || COALESCE(topic_keywords, '')) ~* %s
+                                          OR (embedding IS NOT NULL AND (1 - (embedding <=> %s::vector)) >= 0.25)
+                                      )
+                                );
+                                """,
+                                [*params, cutoff, token_rx or word_rx, query_vec],
+                            )
+                        elif word_rx:
+                            cur.execute(
+                                f"""
+                                SELECT EXISTS(
+                                    SELECT 1 FROM email_index
+                                    WHERE {base_where} AND received_at < %s
+                                      AND (COALESCE(subject, '') || ' ' || COALESCE(compact_summary, '') || ' ' || COALESCE(topic_keywords, '')) ~* %s
+                                );
+                                """,
+                                [*params, cutoff, token_rx or word_rx],
+                            )
+                        else:
+                            cur.execute(
+                                f"SELECT EXISTS(SELECT 1 FROM email_index WHERE {base_where} AND received_at < %s);",
+                                [*params, cutoff],
+                            )
                         older_available = bool(cur.fetchone()[0])
 
                     if query_vec and word_rx:
@@ -935,7 +1226,7 @@ class EmailIndexService:
                             ORDER BY score DESC, received_at DESC NULLS LAST
                             LIMIT %s;
                             """,
-                            [word_rx, query_vec, *params, *date_params, word_rx, query_vec, sql_limit],
+                            [word_rx, query_vec, *params, *date_params, token_rx or word_rx, query_vec, sql_limit],
                         )
                     elif word_rx:
                         cur.execute(
@@ -949,7 +1240,7 @@ class EmailIndexService:
                             ORDER BY received_at DESC NULLS LAST
                             LIMIT %s;
                             """,
-                            [*params, *date_params, word_rx, sql_limit],
+                            [*params, *date_params, token_rx or word_rx, sql_limit],
                         )
                     else:
                         cur.execute(
@@ -968,13 +1259,14 @@ class EmailIndexService:
 
             topic_boosts: dict[str, float] = {}
             mem = self.memory_service
-            if rows and mem and mem.is_available() and hasattr(mem, "get_topic_similarity_scores"):
+            if only_important and rows and mem and mem.is_available() and hasattr(mem, "get_topic_similarity_scores"):
                 try:
-                    candidate_texts = [f"{r[4] or ''} {r[9] or ''}".strip() for r in rows]
+                    top_rows = rows[:40]
+                    candidate_texts = [f"{r[4] or ''} {r[9] or ''}".strip() for r in top_rows]
                     scores = mem.get_topic_similarity_scores(user_email, candidate_texts)
                     topic_boosts = {
-                        str(rows[idx][0]): float(scores[idx])
-                        for idx in range(min(len(rows), len(scores)))
+                        str(top_rows[idx][0]): float(scores[idx])
+                        for idx in range(min(len(top_rows), len(scores)))
                     }
                 except Exception:
                     topic_boosts = {}
@@ -983,6 +1275,7 @@ class EmailIndexService:
                 rows,
                 user_email=user_email,
                 only_important=only_important,
+                has_topic_query=bool(clean_topic),
                 limit=limit,
                 user_name_override=user_name_override,
                 sender_affinity=sender_affinity,

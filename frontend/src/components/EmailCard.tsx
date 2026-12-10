@@ -31,19 +31,25 @@ function parseSender(rawSender: string): {
 
 function renderLinkifiedText(text: string) {
   const urlRegex = /(https?:\/\/[^\s]+)/g;
+  const trailingPunctRegex = /[.,);!?]+$/;
   const parts = text.split(urlRegex);
   return parts.map((part, index) => {
-    if (part.match(urlRegex)) {
+    if (/^https?:\/\/[^\s]+$/.test(part)) {
+      const cleanUrl = part.replace(trailingPunctRegex, "");
+      const trailing = part.slice(cleanUrl.length);
+      if (!cleanUrl) return part;
       return (
-        <a
-          key={index}
-          href={part}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="email-inline-link"
-        >
-          {part}
-        </a>
+        <React.Fragment key={index}>
+          <a
+            href={cleanUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="email-inline-link"
+          >
+            {cleanUrl}
+          </a>
+          {trailing}
+        </React.Fragment>
       );
     }
     return part;

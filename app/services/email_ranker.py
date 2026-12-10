@@ -108,17 +108,6 @@ def evaluate_email_importance(
         )
     )
 
-    if has_user_mention or affinity >= 0.25 or topic_boost >= 0.65 or "STARRED" in labels:
-        return RankedEmail(
-            email=email,
-            priority="High",
-            is_important=True,
-            is_human=is_human,
-            has_user_mention=has_user_mention,
-            affinity_score=affinity,
-            topic_boost=topic_boost,
-        )
-
     if is_bulk or affinity <= -0.35 or (is_auto and has_unsub):
         return RankedEmail(
             email=email,
@@ -126,6 +115,17 @@ def evaluate_email_importance(
             is_important=False,
             is_human=is_human,
             has_user_mention=False,
+            affinity_score=affinity,
+            topic_boost=topic_boost,
+        )
+
+    if has_user_mention or affinity >= 0.25 or topic_boost >= 0.65 or "STARRED" in labels:
+        return RankedEmail(
+            email=email,
+            priority="High",
+            is_important=True,
+            is_human=is_human,
+            has_user_mention=has_user_mention,
             affinity_score=affinity,
             topic_boost=topic_boost,
         )
@@ -251,12 +251,7 @@ def deduplicate_automated_results(matches: list[dict[str, Any]], limit: int) -> 
     chosen.extend(human_indexed[:limit])
     remaining = limit - len(chosen)
     if remaining > 0 and auto_capped_indexed:
-        auto_cap = min(remaining, max(4, limit // 2))
-        chosen.extend(auto_capped_indexed[:auto_cap])
-        leftover_auto = auto_capped_indexed[auto_cap:]
-        remaining = limit - len(chosen)
-        if remaining > 0 and leftover_auto:
-            chosen.extend(leftover_auto[:remaining])
+        chosen.extend(auto_capped_indexed[:remaining])
     remaining = limit - len(chosen)
     if remaining > 0 and deferred_indexed:
         chosen.extend(deferred_indexed[:remaining])

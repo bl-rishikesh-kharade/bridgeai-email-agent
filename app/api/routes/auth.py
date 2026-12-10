@@ -1,6 +1,8 @@
+import hmac
 import json
 import logging
 from pathlib import Path
+import secrets
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
@@ -61,14 +63,11 @@ def build_router(oauth_manager, email_provider):
                     session_provider, _ = resolve_session_provider(request, response, oauth_manager, email_provider)
                     return {"connected": True, "email": session_provider.get_account_email()}
                 except Exception:
-                    if cached_email:
+                    if cached_email and token_data.get("refresh_token"):
                         return {"connected": True, "email": cached_email}
-                    try:
+                    if not isinstance(email_provider, GmailEmailProvider):
                         return {"connected": True, "email": email_provider.get_account_email()}
-                    except Exception:
-                        if token_data.get("refresh_token"):
-                            return {"connected": True, "email": None}
-                        return {"connected": False, "email": None}
+                    return {"connected": False, "email": None}
 
         # 2. Check local saved authorization (Local Desktop mode)
         if not oauth_manager.has_saved_authorization():
@@ -83,16 +82,30 @@ def build_router(oauth_manager, email_provider):
             except Exception:
                 stored = _read_token_file(oauth_manager.token_path)
                 if stored and stored.get("refresh_token"):
-                    return {"connected": True, "email": stored.get("account") or None}
+                    return {"connected": True, "email": stored.get("email") or None}
                 return {"connected": False, "email": None}
 
     @router.get("/login")
     def login(request: Request):
         """Initiate Web OAuth redirect (used in cloud/Vercel environments)."""
         redirect_uri, is_https = _resolve_redirect_uri(request)
+        oauth_state: str | None = secrets.token_urlsafe(24)
         try:
-            auth_url, code_verifier = oauth_manager.get_authorization_url(redirect_uri)
+            try:
+                auth_url, code_verifier = oauth_manager.get_authorization_url(redirect_uri, state=oauth_state)
+            except TypeError:
+                oauth_state = None
+                auth_url, code_verifier = oauth_manager.get_authorization_url(redirect_uri)
             response = RedirectResponse(auth_url, headers=_NO_CACHE_HEADERS)
+            if oauth_state:
+                response.set_cookie(
+                    key="bridgeai_oauth_state",
+                    value=oauth_state,
+                    httponly=True,
+                    samesite="lax",
+                    secure=is_https,
+                    max_age=600,
+                )
             if code_verifier:
                 response.set_cookie(
                     key="bridgeai_code_verifier",
@@ -104,11 +117,16 @@ def build_router(oauth_manager, email_provider):
                 )
             return response
         except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"Failed to generate authorization URL: {exc}") from exc
+            logger.exception("Failed to generate authorization URL: %s", exc)
+            raise HTTPException(status_code=500, detail="Failed to initiate Google authorization.") from exc
 
     @router.get("/callback", name="auth_callback")
-    def callback(code: str, request: Request):
+    def callback(code: str, request: Request, state: str | None = None):
         """Receive Google OAuth callback, store token in session cookie, and redirect directly to home."""
+        expected_state = request.cookies.get("bridgeai_oauth_state")
+        if expected_state and (not state or not hmac.compare_digest(expected_state, state)):
+            raise HTTPException(status_code=400, detail="Invalid OAuth state parameter. Please try signing in again.")
+
         redirect_uri, _ = _resolve_redirect_uri(request)
         code_verifier = request.cookies.get("bridgeai_code_verifier")
         try:
@@ -128,10 +146,12 @@ def build_router(oauth_manager, email_provider):
 
             response = RedirectResponse(url="/", status_code=303, headers=_NO_CACHE_HEADERS)
             response.delete_cookie("bridgeai_code_verifier", path="/")
+            response.delete_cookie("bridgeai_oauth_state", path="/")
             set_session_cookie(response, token_dict, request)
             return response
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"OAuth authorization failed: {exc}") from exc
+            logger.exception("OAuth callback exchange failed: %s", exc)
+            raise HTTPException(status_code=400, detail="Google OAuth authorization failed. Please try again.") from exc
 
     @router.post("/connect")
     def connect(request: Request):

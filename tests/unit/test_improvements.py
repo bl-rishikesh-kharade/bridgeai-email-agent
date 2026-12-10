@@ -11,8 +11,8 @@ from app.api.routes.agent import build_router as build_agent_router
 from app.core import database as db_module
 from app.prompts.agent_system_prompt import build_agent_system_prompt, compute_temporal_context, resolve_temporal_now
 from app.schemas.email import Email
+from app.schemas.llm import AgentToolCall, AgentTurn
 from app.services import groq_service as groq_module
-from app.services.ai_service import AgentToolCall, AgentTurn
 from app.services.chat_service import ChatService, build_chat_service
 from app.services.email_index_service import EmailIndexService, _build_whole_word_regex
 from app.services.email_ranker import (
@@ -206,7 +206,7 @@ def test_groq_service_preserves_native_tool_call_id_and_role_tool(monkeypatch):
     monkeypatch.setattr(groq_module, "HAS_GROQ", True)
     monkeypatch.setattr(groq_module, "Groq", lambda api_key: fake_client)
 
-    svc = GroqService(api_key="test-key", model="qwen/qwen3.8-27b", fallback_model="openai/gpt-oss-120b")
+    svc = GroqService(api_key="test-key", model="openai/gpt-oss-120b")
     turn1 = svc.agent_turn(
         messages=[{"role": "user", "content": "Show recent emails"}],
         tool_declarations=[{"name": "list_recent_emails", "description": "List", "parameters_json_schema": {}}],

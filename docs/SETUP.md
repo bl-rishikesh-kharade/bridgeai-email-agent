@@ -1,17 +1,18 @@
-# BridgeAI Email Agent setup
+# BridgeAI Email Agent Setup
 
-BridgeAI runs on your computer and connects to one Gmail account. You provide the Google OAuth client and Gemini API key for your installation. The app requests read-only Gmail access. It does not save chat history.
+BridgeAI runs locally or on serverless web hosting (Vercel) and connects securely to Gmail via Google OAuth 2.0. You provide your AI API key (`GEMINI_API_KEY` by default, or `GROQ_API_KEY` if `LLM_PROVIDER=groq`) and an optional Neon PostgreSQL (`DATABASE_URL`) instance for persistent conversations, response caching, adaptive learning, and hybrid `pgvector` search.
 
-## Before you start
+## Before You Start
 
 - Python 3.12 or newer
-- A Gemini API key from [Google AI Studio](https://aistudio.google.com/)
-- A Google Cloud OAuth **Desktop app** client JSON file with the Gmail API enabled
+- A Gemini API key from [Google AI Studio](https://aistudio.google.com/) (or a Groq API key)
+- A Google Cloud OAuth **Desktop app** (local) or **Web application** (deployed) client with the **Gmail API** enabled
+- Optional (recommended): A [Neon](https://neon.tech/) PostgreSQL database with `pgvector`
 
 ## Windows
 
-1. Install Python 3.12 or newer and enable **Add Python to PATH** in the installer. Extract the project ZIP to a folder such as `C:\BridgeAI`.
-2. Open PowerShell in the extracted `bridgeai-email-agent` folder and create the virtual environment:
+1. Install Python 3.12 or newer and enable **Add Python to PATH**.
+2. Open PowerShell in the `bridgeai-email-agent` folder and create the virtual environment:
 
    ```powershell
    py -3.12 -m venv .venv
@@ -20,27 +21,26 @@ BridgeAI runs on your computer and connects to one Gmail account. You provide th
    python -m pip install -r requirements.txt
    ```
 
-3. In Google Cloud Console, create or select a project, enable **Gmail API**, configure Google Auth Platform for your account, and create a **Desktop app** OAuth client. Download its JSON file. If Google's OAuth app is in Testing, add your account as a test user.
-4. Create the local configuration and credentials folder:
+3. In Google Cloud Console, enable **Gmail API**, configure the OAuth consent screen, and create a **Desktop app** OAuth client (download its JSON) or a **Web application** client (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`). If your OAuth app is in Testing, add your Google account as a test user.
+4. Create your local config and credentials folder:
 
    ```powershell
    Copy-Item .env.example .env
    New-Item -ItemType Directory -Force credentials
    ```
 
-5. Put the downloaded OAuth JSON at `credentials\credentials.json`. Edit `.env` and set `GEMINI_API_KEY` to your key. Keep `.env`, the OAuth JSON, and the generated `token.json` private; they are ignored by Git.
+5. Place your downloaded OAuth JSON at `credentials\credentials.json`. Edit `.env` to set `GEMINI_API_KEY` and optionally `DATABASE_URL` and `TOKEN_ENCRYPTION_KEY`. Keep `.env`, `credentials/`, and `token.json` private — they are excluded by `.gitignore`.
 6. Start the app:
 
    ```powershell
    python run.py
    ```
 
-7. Open `http://127.0.0.1:8000`, select **Connect Google**, sign in to the Gmail account you want to use, and approve read-only Gmail access. Google opens in your browser; after authorization, BridgeAI saves the token locally and opens the chat workspace.
+7. Open `http://127.0.0.1:8000`, click **Continue with Google**, authorize access, and start chatting.
 
-## macOS
+## macOS / Linux
 
-1. Install Python 3.12 or newer. Extract the ZIP, then open Terminal in the extracted `bridgeai-email-agent` folder.
-2. Create the virtual environment and install requirements:
+1. Open Terminal in `bridgeai-email-agent` and create the virtual environment:
 
    ```bash
    python3 -m venv .venv
@@ -49,30 +49,37 @@ BridgeAI runs on your computer and connects to one Gmail account. You provide th
    python -m pip install -r requirements.txt
    ```
 
-3. In Google Cloud Console, create or select a project, enable **Gmail API**, configure Google Auth Platform for your account, and create a **Desktop app** OAuth client. Download its JSON file. If Google's OAuth app is in Testing, add your account as a test user.
-4. Create local configuration and credentials folders:
+2. Create local configuration and credentials folders:
 
    ```bash
    cp .env.example .env
    mkdir -p credentials
    ```
 
-5. Put the downloaded OAuth JSON at `credentials/credentials.json`. Edit `.env` and set `GEMINI_API_KEY` to your key. Keep `.env`, the OAuth JSON, and the generated `token.json` private; they are ignored by Git.
-6. Start the app:
+3. Place your OAuth JSON at `credentials/credentials.json`, configure `.env` (`GEMINI_API_KEY`, optional `DATABASE_URL` / `TOKEN_ENCRYPTION_KEY`), and run:
 
    ```bash
    python run.py
    ```
 
-7. Open `http://127.0.0.1:8000`, select **Connect Google**, sign in to the Gmail account you want to use, and approve read-only Gmail access. Google opens in your browser; after authorization, BridgeAI saves the token locally and opens the chat workspace.
+4. Open `http://127.0.0.1:8000` in your browser.
 
-## Using the chat
+## Rebuilding the Frontend (Optional)
 
-- Select **Unread important** to list mail that Gmail marks both **Important** and **Unread**. If there are more than 100 unread important messages, results are restricted to those from the last 48 hours.
-- Type a request to list or search Gmail, or ask Gemini to review a selected email. Chat history is kept only in the current page and is cleared when you reload or close it.
-- Email results show the subject, sender, and date. **View in Gmail** opens that message in the connected account.
+FastAPI serves prebuilt assets from `app/static/react-ui/` (or `frontend/dist/` when present). To rebuild after editing `frontend/src/`:
 
-The built-in email provider currently supports Gmail. Outlook, Yahoo, and other providers are not configured in this version. The interface source is React; Node.js is needed only if you plan to edit and rebuild it. See [README.md](README.md) for project details.
+```bash
+cd frontend
+npm install
+npm run build
+```
 
-To disconnect or authorize a different Google account, stop BridgeAI, remove the local `token.json`, start the app again, and select **Connect Google**.
-On later launches, a valid saved token is reused, so the chat opens without repeating consent. Google authorization can still require reconnection if revoked or expired under the OAuth app's publishing/testing settings.
+Then copy `frontend/dist/` into `app/static/react-ui/` so packaged/deployed builds include the latest UI.
+
+## Using the Workspace
+
+- **Unread important**: Ranks unread mail by human relevance, user mentions, starred labels, and learned sender/topic affinity (not bulk promotions).
+- **Natural Chat & Follow-up Pills**: Ask about senders, topics, spam, sent mail, or open individual emails. Conversations persist across page reloads in PostgreSQL when `DATABASE_URL` is configured.
+- **Mark as Read & Meeting Links**: Select email cards to mark them read directly in Gmail and sync the index immediately, or launch detected Google Meet / Zoom / Teams links in one click.
+
+To disconnect or switch Google accounts, click **Switch account** in the Settings menu (or stop the app and delete local `token.json`).

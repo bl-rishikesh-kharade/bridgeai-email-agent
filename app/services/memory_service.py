@@ -5,6 +5,7 @@ across sessions without hardcoded queries.
 """
 
 from concurrent.futures import ThreadPoolExecutor
+import json
 import re
 from typing import Any
 
@@ -54,7 +55,7 @@ def _normalize_sender_key(sender_email: str | None) -> str:
 
 
 class MemoryService:
-    """Manages conversational memory, learned sender affinity, topic exemplars, and pgvector retrieval."""
+    """Manages conversational memory, active thread state, cache memory, and pgvector retrieval."""
 
     def __init__(self, database_url: str | None = None):
         self.database_url = database_url if database_url is not None else settings.database_url
@@ -123,6 +124,43 @@ class MemoryService:
                         );
                         CREATE INDEX IF NOT EXISTS idx_user_exemplars_user_email
                             ON user_importance_exemplars(user_email, created_at DESC);
+
+                        CREATE TABLE IF NOT EXISTS conversations (
+                            conversation_id VARCHAR(128) PRIMARY KEY,
+                            user_email VARCHAR(255) NOT NULL,
+                            title VARCHAR(255),
+                            active_state JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+                            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                            updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+                        );
+                        CREATE INDEX IF NOT EXISTS idx_conversations_user_updated
+                            ON conversations(user_email, updated_at DESC);
+
+                        CREATE TABLE IF NOT EXISTS conversation_messages (
+                            id BIGSERIAL PRIMARY KEY,
+                            conversation_id VARCHAR(128) NOT NULL REFERENCES conversations(conversation_id) ON DELETE CASCADE,
+                            user_email VARCHAR(255) NOT NULL,
+                            role VARCHAR(20) NOT NULL,
+                            content TEXT NOT NULL,
+                            metadata JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+                            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+                        );
+                        CREATE INDEX IF NOT EXISTS idx_conversation_messages_conv_id
+                            ON conversation_messages(conversation_id, id ASC);
+
+                        CREATE TABLE IF NOT EXISTS response_cache (
+                            cache_key VARCHAR(255) PRIMARY KEY,
+                            user_email VARCHAR(255) NOT NULL,
+                            cache_kind VARCHAR(50) NOT NULL DEFAULT 'knowledge_digest',
+                            mailbox_version VARCHAR(128),
+                            payload JSONB NOT NULL,
+                            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                            expires_at TIMESTAMP WITH TIME ZONE NOT NULL
+                        );
+                        CREATE INDEX IF NOT EXISTS idx_response_cache_user_kind
+                            ON response_cache(user_email, cache_kind);
+                        CREATE INDEX IF NOT EXISTS idx_response_cache_expires
+                            ON response_cache(expires_at);
                         """
                     )
                     previous_type = ensure_vector_dimension(cur, "chat_memories", EMBEDDING_DIM)
@@ -325,7 +363,7 @@ class MemoryService:
         self._executor.submit(self.record_importance_exemplar, user_email, topic_summary)
 
     def get_topic_similarity_scores(self, user_email: str, texts: list[str]) -> list[float]:
-        """Compute max cosine similarity of each candidate text to user's engaged topic exemplars."""
+        """Compute max cosine similarity of each candidate text to user's engaged topic exemplars in 1 DB query."""
         if not self.database_url or not HAS_POSTGRES or not user_email or not texts:
             return [0.0 for _ in texts]
         try:
@@ -333,34 +371,55 @@ class MemoryService:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
-                        SELECT EXISTS(
-                            SELECT 1 FROM user_importance_exemplars
-                            WHERE user_email = %s AND embedding IS NOT NULL
-                        );
+                        SELECT embedding::text
+                        FROM user_importance_exemplars
+                        WHERE user_email = %s AND embedding IS NOT NULL
+                        ORDER BY created_at DESC
+                        LIMIT %s;
                         """,
-                        (user_email,),
+                        (user_email, MAX_EXEMPLARS_PER_USER),
                     )
-                    row = cur.fetchone()
-                    if not row or not row[0]:
-                        return [0.0 for _ in texts]
+                    exemplar_rows = cur.fetchall()
+            if not exemplar_rows:
+                return [0.0 for _ in texts]
 
-                    scores: list[float] = []
-                    for txt in texts:
-                        vec = self.generate_embedding(txt[:600], is_query=True) if txt and txt.strip() else None
-                        if not vec:
-                            scores.append(0.0)
-                            continue
-                        cur.execute(
-                            """
-                            SELECT COALESCE(MAX(1 - (embedding <=> %s::vector)), 0.0)
-                            FROM user_importance_exemplars
-                            WHERE user_email = %s AND embedding IS NOT NULL;
-                            """,
-                            (vec, user_email),
-                        )
-                        sim_row = cur.fetchone()
-                        scores.append(float(sim_row[0] or 0.0) if sim_row else 0.0)
-                    return scores
+            exemplar_vecs: list[list[float]] = []
+            for row in exemplar_rows:
+                raw = row[0] if row else None
+                if isinstance(raw, (list, tuple)):
+                    exemplar_vecs.append([float(x) for x in raw])
+                elif isinstance(raw, str) and raw.startswith("["):
+                    exemplar_vecs.append([float(x) for x in raw.strip("[]").split(",") if x.strip()])
+            if not exemplar_vecs:
+                return [0.0 for _ in texts]
+
+            from app.core.embeddings import generate_embeddings_batch as _batch_embed
+
+            query_vecs = _batch_embed(
+                [t[:600] if t else "" for t in texts],
+                client=self._get_embedding_model(),
+                is_query=True,
+            )
+
+            def _norm(v: list[float]) -> float:
+                return sum(x * x for x in v) ** 0.5 or 1.0
+
+            ex_norms = [_norm(ev) for ev in exemplar_vecs]
+            scores: list[float] = []
+            for qv in query_vecs:
+                if not qv:
+                    scores.append(0.0)
+                    continue
+                qn = _norm(qv)
+                best = 0.0
+                for ev, en in zip(exemplar_vecs, ex_norms):
+                    if len(ev) != len(qv):
+                        continue
+                    sim = sum(a * b for a, b in zip(qv, ev)) / (qn * en)
+                    if sim > best:
+                        best = sim
+                scores.append(best)
+            return scores
         except Exception as exc:
             logger.debug("Could not score topic exemplars: %s", exc)
             return [0.0 for _ in texts]
@@ -483,8 +542,274 @@ class MemoryService:
             logger.warning("Failed to retrieve memories from PostgreSQL: %s", exc)
             return []
 
+    @staticmethod
+    def _decode_json(value: Any, default: Any) -> Any:
+        if value is None:
+            return default
+        if isinstance(value, (dict, list)):
+            return value
+        try:
+            return json.loads(value)
+        except Exception:
+            return default
+
+    def get_conversation_context(
+        self,
+        user_email: str,
+        conversation_id: str | None,
+        *,
+        limit: int = 16,
+    ) -> dict[str, Any]:
+        """Fetch recent turns and sticky active_state for a conversation from Postgres."""
+        if not self.database_url or not HAS_POSTGRES or not user_email or not conversation_id:
+            return {"messages": [], "active_state": {}}
+        try:
+            with self._get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT active_state
+                        FROM conversations
+                        WHERE conversation_id = %s AND user_email = %s;
+                        """,
+                        (conversation_id, user_email),
+                    )
+                    conv_row = cur.fetchone()
+                    active_state = self._decode_json(conv_row[0], {}) if conv_row else {}
+
+                    cur.execute(
+                        """
+                        SELECT role, content, metadata, created_at
+                        FROM conversation_messages
+                        WHERE conversation_id = %s AND user_email = %s
+                        ORDER BY id DESC
+                        LIMIT %s;
+                        """,
+                        (conversation_id, user_email, max(1, limit)),
+                    )
+                    rows = cur.fetchall()
+
+            messages = []
+            for role, content, meta_raw, created_at in reversed(rows):
+                messages.append({
+                    "role": role,
+                    "text": content,
+                    "metadata": self._decode_json(meta_raw, {}),
+                    "created_at": created_at.isoformat() if created_at else None,
+                })
+            return {"messages": messages, "active_state": active_state}
+        except Exception as exc:
+            logger.debug("Could not load conversation context for %s: %s", conversation_id, exc)
+            return {"messages": [], "active_state": {}}
+
+    def get_conversation_history_for_ui(
+        self,
+        user_email: str,
+        conversation_id: str | None,
+        *,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Load full ordered UI messages from Postgres for reload/Ctrl+R restoration."""
+        if not self.database_url or not HAS_POSTGRES or not user_email or not conversation_id:
+            return []
+        try:
+            with self._get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT id, role, content, metadata, created_at
+                        FROM conversation_messages
+                        WHERE conversation_id = %s AND user_email = %s
+                        ORDER BY id ASC
+                        LIMIT %s;
+                        """,
+                        (conversation_id, user_email, max(1, limit)),
+                    )
+                    rows = cur.fetchall()
+            ui_messages: list[dict[str, Any]] = []
+            for msg_id, role, content, meta_raw, created_at in rows:
+                meta = self._decode_json(meta_raw, {})
+                ui_messages.append({
+                    "id": f"pg-{msg_id}",
+                    "role": role,
+                    "text": content,
+                    "created_at": created_at.isoformat() if created_at else None,
+                    "email_options": meta.get("email_options") or [],
+                    "suggested_choices": meta.get("suggested_choices") or [],
+                    "referenced_email_ids": meta.get("referenced_email_ids") or [],
+                })
+            return ui_messages
+        except Exception as exc:
+            logger.debug("Could not load UI conversation history for %s: %s", conversation_id, exc)
+            return []
+
+    def append_conversation_turn(
+        self,
+        user_email: str,
+        conversation_id: str | None,
+        user_message: str,
+        assistant_message: str,
+        *,
+        assistant_metadata: dict[str, Any] | None = None,
+        active_state: dict[str, Any] | None = None,
+    ) -> bool:
+        """Persist user & assistant turns plus sticky conversation active_state in Postgres."""
+        clean_user = (user_message or "").strip()
+        clean_assistant = (assistant_message or "").strip()
+        if (
+            not self.database_url
+            or not HAS_POSTGRES
+            or not user_email
+            or not conversation_id
+            or not clean_user
+            or not clean_assistant
+        ):
+            return False
+
+        title = clean_user[:80]
+        state_json = json.dumps(active_state or {}, default=str)
+        meta_json = json.dumps(assistant_metadata or {}, default=str)
+        try:
+            with self._get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO conversations (conversation_id, user_email, title, active_state, updated_at)
+                        VALUES (%s, %s, %s, %s::jsonb, CURRENT_TIMESTAMP)
+                        ON CONFLICT (conversation_id) DO UPDATE SET
+                            active_state = COALESCE(%s::jsonb, conversations.active_state),
+                            updated_at = CURRENT_TIMESTAMP
+                        WHERE conversations.user_email = EXCLUDED.user_email;
+                        """,
+                        (conversation_id, user_email, title, state_json, state_json),
+                    )
+                    cur.execute(
+                        """
+                        INSERT INTO conversation_messages (conversation_id, user_email, role, content, metadata)
+                        VALUES (%s, %s, 'user', %s, '{}'::jsonb);
+                        """,
+                        (conversation_id, user_email, clean_user),
+                    )
+                    cur.execute(
+                        """
+                        INSERT INTO conversation_messages (conversation_id, user_email, role, content, metadata)
+                        VALUES (%s, %s, 'assistant', %s, %s::jsonb);
+                        """,
+                        (conversation_id, user_email, clean_assistant, meta_json),
+                    )
+                conn.commit()
+            return True
+        except Exception as exc:
+            logger.warning("Failed to append conversation turn in Postgres: %s", exc)
+            return False
+
+    def get_cached_response(
+        self,
+        user_email: str,
+        cache_key: str,
+        *,
+        mailbox_version: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Return non-expired cached response payload from Postgres if mailbox_version matches."""
+        if not self.database_url or not HAS_POSTGRES or not user_email or not cache_key:
+            return None
+        try:
+            with self._get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT mailbox_version, payload
+                        FROM response_cache
+                        WHERE cache_key = %s
+                          AND user_email = %s
+                          AND expires_at > CURRENT_TIMESTAMP;
+                        """,
+                        (cache_key, user_email),
+                    )
+                    row = cur.fetchone()
+            if not row:
+                return None
+            stored_version, raw_payload = row
+            if mailbox_version is not None and stored_version != mailbox_version:
+                return None
+            decoded = self._decode_json(raw_payload, None)
+            return decoded if isinstance(decoded, dict) else None
+        except Exception as exc:
+            logger.debug("Response cache lookup skipped: %s", exc)
+            return None
+
+    def set_cached_response(
+        self,
+        user_email: str,
+        cache_key: str,
+        payload: dict[str, Any],
+        *,
+        cache_kind: str = "knowledge_digest",
+        mailbox_version: str | None = None,
+        ttl_seconds: int = 600,
+    ) -> bool:
+        """Store or refresh a cached response payload in Postgres."""
+        if not self.database_url or not HAS_POSTGRES or not user_email or not cache_key or not payload:
+            return False
+        try:
+            payload_json = json.dumps(payload, default=str)
+            ttl = max(30, min(int(ttl_seconds), 86400))
+            with self._get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "DELETE FROM response_cache WHERE user_email = %s AND expires_at <= CURRENT_TIMESTAMP;",
+                        (user_email,),
+                    )
+                    cur.execute(
+                        """
+                        INSERT INTO response_cache (
+                            cache_key, user_email, cache_kind, mailbox_version, payload, expires_at
+                        )
+                        VALUES (
+                            %s, %s, %s, %s, %s::jsonb,
+                            CURRENT_TIMESTAMP + (%s * INTERVAL '1 second')
+                        )
+                        ON CONFLICT (cache_key) DO UPDATE SET
+                            cache_kind = EXCLUDED.cache_kind,
+                            mailbox_version = EXCLUDED.mailbox_version,
+                            payload = EXCLUDED.payload,
+                            created_at = CURRENT_TIMESTAMP,
+                            expires_at = EXCLUDED.expires_at;
+                        """,
+                        (cache_key, user_email, cache_kind, mailbox_version, payload_json, ttl),
+                    )
+                conn.commit()
+            return True
+        except Exception as exc:
+            logger.debug("Response cache write skipped: %s", exc)
+            return False
+
+    def invalidate_user_cache(self, user_email: str, *, cache_kind: str | None = None) -> int:
+        """Invalidate cached answers for a user when mailbox state or read/unread labels change."""
+        if not self.database_url or not HAS_POSTGRES or not user_email:
+            return 0
+        try:
+            with self._get_connection() as conn:
+                with conn.cursor() as cur:
+                    if cache_kind:
+                        cur.execute(
+                            "DELETE FROM response_cache WHERE user_email = %s AND cache_kind = %s;",
+                            (user_email, cache_kind),
+                        )
+                    else:
+                        cur.execute(
+                            "DELETE FROM response_cache WHERE user_email = %s;",
+                            (user_email,),
+                        )
+                    deleted = cur.rowcount
+                conn.commit()
+            return deleted
+        except Exception as exc:
+            logger.debug("Response cache invalidation skipped: %s", exc)
+            return 0
+
     def clear_memories(self, user_email: str) -> int:
-        """Clear long-term memory for a specific user."""
+        """Clear long-term memory and cached responses for a specific user."""
         if not self.database_url or not HAS_POSTGRES:
             return 0
         try:
@@ -492,6 +817,7 @@ class MemoryService:
                 with conn.cursor() as cur:
                     cur.execute("DELETE FROM chat_memories WHERE user_email = %s;", (user_email,))
                     deleted = cur.rowcount
+                    cur.execute("DELETE FROM response_cache WHERE user_email = %s;", (user_email,))
                 conn.commit()
             log_event("memory.cleared", user_email=user_email, deleted_count=deleted)
             return deleted

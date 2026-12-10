@@ -46,10 +46,10 @@ class FakeEmailProvider:
     def list_filtered_emails(
         self, filter_id: str, limit: int = 20, *, include_spam_trash: bool = False
     ) -> list[Email]:
-        if filter_id in {"important_unread", "important_unread_last_48_hours"}:
+        if filter_id == "important_unread":
             matches = [email for email in self._emails.values()
                        if not email.is_read and any(label.casefold() == "important" for label in email.labels)]
-        elif filter_id in {"unread", "unread_last_48_hours"}:
+        elif filter_id == "unread":
             matches = [email for email in self._emails.values() if not email.is_read]
         elif filter_id == "all":
             matches = list(self._emails.values())
@@ -59,14 +59,6 @@ class FakeEmailProvider:
         else:
             raise ValueError("Unsupported fake email filter.")
         return matches[:limit]
-
-    def has_more_filtered_emails(self, filter_id: str, threshold: int = 100) -> bool:
-        if "important" in filter_id:
-            matches = [email for email in self._emails.values()
-                       if not email.is_read and any(label.casefold() == "important" for label in email.labels)]
-        else:
-            matches = [email for email in self._emails.values() if not email.is_read]
-        return len(matches) > threshold
 
     def get_account_email(self) -> str:
         return "user@example.com"

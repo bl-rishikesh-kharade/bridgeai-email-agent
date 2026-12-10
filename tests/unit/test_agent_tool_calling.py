@@ -1,6 +1,6 @@
 from google.genai import types
 
-from app.services import ai_service
+from app.services import gemini_service
 
 
 class FakeModels:
@@ -19,8 +19,8 @@ def test_agent_turn_uses_manual_function_calling_and_normalizes_tool_calls(monke
     response = type("Response", (), {"text": None, "function_calls": [function_call],
                                      "candidates": [types.Candidate(content=content)]})()
     models = FakeModels(response)
-    monkeypatch.setattr(ai_service.genai, "Client", lambda **_kwargs: type("Client", (), {"models": models})())
-    service = ai_service.AIService(api_key="test-only")
+    monkeypatch.setattr(gemini_service.genai, "Client", lambda **_kwargs: type("Client", (), {"models": models})())
+    service = gemini_service.GeminiService(api_key="test-only")
 
     turn = service.agent_turn(
         [types.Content(role="user", parts=[types.Part.from_text(text="Did Karthik email me?")])],
@@ -41,8 +41,8 @@ def test_agent_turn_can_disable_tools_after_workflow_limit(monkeypatch):
     response = type("Response", (), {"text": "Please narrow the request.", "function_calls": None,
                                      "candidates": [types.Candidate(content=content)]})()
     models = FakeModels(response)
-    monkeypatch.setattr(ai_service.genai, "Client", lambda **_kwargs: type("Client", (), {"models": models})())
-    service = ai_service.AIService(api_key="test-only")
+    monkeypatch.setattr(gemini_service.genai, "Client", lambda **_kwargs: type("Client", (), {"models": models})())
+    service = gemini_service.GeminiService(api_key="test-only")
 
     turn = service.agent_turn([], [{"name": "tool", "description": "test", "parameters_json_schema": {"type": "object"}}], "prompt", tools_enabled=False)
 

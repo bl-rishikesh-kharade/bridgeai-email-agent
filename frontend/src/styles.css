@@ -29,11 +29,9 @@
   --surface-translucent: rgba(245, 248, 255, 0.86);
   --surface-elevated: #ffffff;
   --surface-subtle: #edf3ff;
-  --surface-hover: #e3ecff;
   --surface-assistant: #ffffff;
   --surface-selected: #eef4ff;
   --surface-code: #eef3fb;
-  --surface-disabled: #e2e8f4;
   --line: #dce5f4;
   --line-soft: #e9effa;
   --line-hover: #c0cfe8;
@@ -45,10 +43,8 @@
   --accent-ink: #ffffff;
   --accent-text: #0044eb;
   --accent-soft: #eaf1ff;
-  --accent-soft-hover: #dbe7ff;
   --accent-border: #bdd2ff;
   --accent-ring: rgba(0, 68, 235, 0.16);
-  --brand-gradient: linear-gradient(135deg, #0044eb 0%, #0e50f2 55%, #1d74f5 100%);
   --ambient-glow:
     radial-gradient(ellipse 70% 42% at 50% -4%, rgba(0, 68, 235, 0.09), transparent 72%),
     radial-gradient(circle at 82% 8%, rgba(232, 108, 37, 0.05), transparent 45%),
@@ -98,11 +94,9 @@
   --surface-translucent: rgba(8, 13, 26, 0.85);
   --surface-elevated: #0f172a;
   --surface-subtle: #16213a;
-  --surface-hover: #1d2b4a;
   --surface-assistant: #0f172a;
   --surface-selected: rgba(59, 130, 246, 0.13);
   --surface-code: #17233d;
-  --surface-disabled: #17233d;
   --line: #1d2a44;
   --line-soft: #152036;
   --line-hover: #2d4066;
@@ -113,10 +107,8 @@
   --accent-ink: #ffffff;
   --accent-text: #60a5fa;
   --accent-soft: rgba(59, 130, 246, 0.14);
-  --accent-soft-hover: rgba(59, 130, 246, 0.22);
   --accent-border: rgba(96, 165, 250, 0.34);
   --accent-ring: rgba(59, 130, 246, 0.25);
-  --brand-gradient: linear-gradient(135deg, #0044eb 0%, #3b82f6 55%, #38bdf8 100%);
   --logo-frame-start: #3b82f6;
   --logo-frame-end: #60a5fa;
   --logo-fill: rgba(59, 130, 246, 0.16);
@@ -317,7 +309,11 @@ p {
   box-shadow: 0 3px 12px rgba(0, 0, 0, 0.35);
 }
 
-.brand:hover .brand-mark {
+.brand:disabled {
+  cursor: default;
+}
+
+.brand:hover:not(:disabled) .brand-mark {
   transform: translateY(-1px);
   border-color: var(--accent-border);
   box-shadow: 0 5px 15px rgba(0, 68, 235, 0.18);
@@ -399,7 +395,6 @@ p {
 }
 
 .nav-action-button:hover:not(:disabled),
-.nav-action-button.is-open,
 .nav-icon-button:hover:not(:disabled),
 .nav-icon-button.is-open {
   color: var(--accent-text);
@@ -2013,5 +2008,16 @@ p {
 
   .message-content {
     max-width: 96%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }

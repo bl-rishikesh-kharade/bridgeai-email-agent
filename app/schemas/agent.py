@@ -15,6 +15,7 @@ class ChatHistoryTurn(BaseModel):
 
 class AgentChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
+    conversation_id: str | None = Field(default=None, max_length=128)
     filter_id: ChatFilterId | None = None
     selected_email_id: str | None = Field(default=None, max_length=256)
     context_email_ids: list[str] = Field(default_factory=list, max_length=50)
@@ -32,11 +33,11 @@ class ChatEmailOption(BaseModel):
     receiver: str | None = Field(default=None, max_length=320)
     body_snippet: str | None = Field(default=None, max_length=500)
     received_at: datetime | None = None
-    summary: str | None = Field(default=None, max_length=600)
+    summary: str | None = Field(default=None, max_length=4000)
     priority: Literal["Critical", "High", "Medium", "Low"] | None = None
     requires_action: bool | None = None
     requires_attention: bool | None = None
-    action_items: list[str] = Field(default_factory=list, max_length=10)
+    action_items: list[str] = Field(default_factory=list, max_length=50)
 
 
 class SuggestedChoice(BaseModel):
@@ -46,6 +47,7 @@ class SuggestedChoice(BaseModel):
 
 class AgentChatResponse(BaseModel):
     response: str
+    conversation_id: str | None = None
     current_email_id: str | None = None
     email_options: list[ChatEmailOption] = Field(default_factory=list)
     suggested_choices: list[SuggestedChoice] = Field(default_factory=list)
